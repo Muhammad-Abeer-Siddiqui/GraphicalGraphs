@@ -20,8 +20,8 @@ export function SearchPanel({ onClose, onSelect }: { onClose: () => void; onSele
   }, [project, q, kind]);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 pt-24 backdrop-blur-sm" onClick={onClose}>
-      <div className="glass-strong w-[520px] rounded-2xl p-4 shadow-glow" onClick={(e) => e.stopPropagation()}>
+    <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/50 px-4 pt-24 backdrop-blur-sm" onClick={onClose}>
+      <div className="glass-strong w-full max-w-[520px] rounded-2xl p-4 shadow-glow" onClick={(e) => e.stopPropagation()}>
         <div className="mb-3 flex items-center justify-between">
           <div className="relative flex-1">
             <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500" />

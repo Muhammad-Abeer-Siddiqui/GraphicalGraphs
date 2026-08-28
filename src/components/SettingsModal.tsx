@@ -6,9 +6,9 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const setSetting = useStore((s) => s.setSetting);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={onClose}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onClick={onClose}>
       <div
-        className="glass-strong max-h-[85vh] w-[440px] overflow-y-auto rounded-2xl p-5 shadow-glow"
+        className="glass-strong max-h-[85vh] w-full max-w-[440px] overflow-y-auto rounded-2xl p-5 shadow-glow"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="mb-4 flex items-center justify-between">

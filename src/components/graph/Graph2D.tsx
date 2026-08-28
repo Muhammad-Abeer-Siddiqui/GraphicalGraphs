@@ -138,7 +138,7 @@ function Graph2DInner() {
           zoomable
           nodeColor={minimapColor}
           maskColor="rgba(5,6,12,0.7)"
-          className="!bg-space-900/80 !border !border-space-600 rounded-lg overflow-hidden"
+          className="!bg-space-900/80 !border !border-space-600 hidden sm:block rounded-lg overflow-hidden"
           style={{ width: 160, height: 110 }}
         />
         <Panel position="top-left">

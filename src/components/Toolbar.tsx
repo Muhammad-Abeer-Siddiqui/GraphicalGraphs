@@ -152,7 +152,7 @@ export function Toolbar({ onExport, onShare, onSettings }: { onExport: (e: React
         </div>
       )}
 
-      <div className="ml-auto flex items-center gap-2">
+      <div className="ml-auto hidden items-center gap-2 lg:flex">
         {/* Search */}
         <div className="relative">
           <Search size={13} className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-500" />

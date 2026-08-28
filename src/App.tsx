@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, lazy, Suspense } from 'react';
 import { useStore } from '@/store';
 import { useAppController } from '@/hooks/useAppController';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
 import { Toolbar } from '@/components/Toolbar';
 import { Inspector } from '@/components/panels/Inspector';
 import { CodeEditor } from '@/components/editor/CodeEditor';
@@ -17,7 +18,7 @@ const Graph3D = lazy(() =>
 );
 import { decodeShare, encodeShare, buildShareUrl, exportJSON, exportPNG } from '@/utils/share';
 import { listFunctions } from '@/analysis/controlFlow';
-import { Play, Loader2 } from 'lucide-react';
+import { Play, Loader2, Search, Share2, Maximize2 } from 'lucide-react';
 
 export default function App() {
   const project = useStore((s) => s.project);
@@ -38,7 +39,9 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [exportAnchor, setExportAnchor] = useState<DOMRect | null>(null);
   const [showSearch, setShowSearch] = useState(false);
+  const [mobileTab, setMobileTab] = useState<'graph' | 'code' | 'inspector'>('graph');
   const graphWrapRef = useRef<HTMLDivElement>(null);
+  const isMobile = useMediaQuery('(max-width: 1023px)');
 
   const ctrl = useAppController();
 
@@ -74,6 +77,12 @@ export default function App() {
     }, stepMs);
     return () => window.clearTimeout(id);
   }, [executionRunning, executionStepIndex, executionTrace, settings.animationSpeed, setExecutionRunning, setExecutionStepIndex]);
+
+  // On mobile, surface the Inspector automatically when a node gets selected
+  // (e.g. tapping a node or picking a search result) so details are visible.
+  useEffect(() => {
+    if (isMobile && selectedNodeId) setMobileTab('inspector');
+  }, [selectedNodeId, isMobile]);
 
   const startExecution = () => {
     if (executionTrace) {
@@ -134,6 +143,36 @@ export default function App() {
     <Graph2D />
   );
 
+  const editorPanel = (
+    <div className="flex h-full min-h-0 flex-col">
+      <FileExplorer onSwitch={ctrl.switchFile} onAdd={ctrl.addFiles} onRemove={ctrl.removeFile} />
+      <CodeEditor onChange={ctrl.onCodeChange} />
+    </div>
+  );
+
+  const inspectorPanel = (
+    <div className="h-full w-full overflow-y-auto">
+      <Inspector />
+    </div>
+  );
+
+  const noSymbolsOverlay = project && project.symbols.size === 0 && (
+    <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-4 text-center text-[13px] text-slate-500">
+      No symbols detected. Try a supported language (JS/TS/Python).
+    </div>
+  );
+
+  const renderMobileTab = () => {
+    if (mobileTab === 'code') return editorPanel;
+    if (mobileTab === 'inspector') return inspectorPanel;
+    return (
+      <div ref={graphWrapRef} className="relative h-full w-full">
+        {viz}
+        {noSymbolsOverlay}
+      </div>
+    );
+  };
+
   return (
     <div className="cosmic-bg flex h-full flex-col">
       <header className="flex items-center justify-between border-b border-space-700 bg-space-900/80 px-4 py-2 backdrop-blur">
@@ -155,23 +194,23 @@ export default function App() {
             </span>
           )}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5 sm:gap-2">
           <button
             onClick={startExecution}
             disabled={!project}
-            className="flex items-center gap-1.5 rounded-lg bg-plasma-violet/20 px-3 py-1.5 text-[12px] font-medium text-plasma-violet hover:bg-plasma-violet/30 disabled:opacity-40"
+            className="flex items-center gap-1.5 rounded-lg bg-plasma-violet/20 px-2.5 py-1.5 text-[12px] font-medium text-plasma-violet hover:bg-plasma-violet/30 disabled:opacity-40 sm:px-3"
             title="Run execution animation"
           >
-            <Play size={13} /> Run
+            <Play size={13} /> <span className="hidden sm:inline">Run</span>
           </button>
-          <button onClick={() => setShowSearch(true)} className="rounded-lg border border-space-600 px-3 py-1.5 text-[12px] text-slate-300 hover:bg-space-700">
-            Search
+          <button onClick={() => setShowSearch(true)} className="flex items-center gap-1.5 rounded-lg border border-space-600 px-2.5 py-1.5 text-[12px] text-slate-300 hover:bg-space-700 sm:px-3" title="Search">
+            <Search size={13} /> <span className="hidden sm:inline">Search</span>
           </button>
-          <button onClick={handleShare} className="rounded-lg border border-space-600 px-3 py-1.5 text-[12px] text-slate-300 hover:bg-space-700">
-            Share
+          <button onClick={handleShare} className="flex items-center gap-1.5 rounded-lg border border-space-600 px-2.5 py-1.5 text-[12px] text-slate-300 hover:bg-space-700 sm:px-3" title="Share link">
+            <Share2 size={13} /> <span className="hidden sm:inline">Share</span>
           </button>
-          <button onClick={handleExportClick} className="rounded-lg border border-space-600 px-3 py-1.5 text-[12px] text-slate-300 hover:bg-space-700">
-            Export
+          <button onClick={handleExportClick} className="flex items-center gap-1.5 rounded-lg border border-space-600 px-2.5 py-1.5 text-[12px] text-slate-300 hover:bg-space-700 sm:px-3" title="Export PNG/JSON">
+            <Maximize2 size={13} /> <span className="hidden sm:inline">Export</span>
           </button>
         </div>
       </header>
@@ -193,28 +232,50 @@ export default function App() {
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1">
-        {/* Editor + file explorer */}
-        <div className="flex min-w-0 flex-col border-r border-space-700" style={{ width: `${settings.panelSize * 100}%` }}>
-          <FileExplorer onSwitch={ctrl.switchFile} onAdd={ctrl.addFiles} onRemove={ctrl.removeFile} />
-          <CodeEditor onChange={ctrl.onCodeChange} />
+      {isMobile ? (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div className="relative min-h-0 flex-1">{renderMobileTab()}</div>
+          <nav className="flex shrink-0 border-t border-space-700 bg-space-900/90">
+            {(['graph', 'code', 'inspector'] as const).map((tab) => (
+              <button
+                key={tab}
+                onClick={() => setMobileTab(tab)}
+                className={`flex-1 border-t-2 py-3 text-[13px] font-medium capitalize transition-colors ${
+                  mobileTab === tab
+                    ? 'border-plasma-blue text-plasma-blue'
+                    : 'border-transparent text-slate-400'
+                }`}
+              >
+                {tab}
+              </button>
+            ))}
+          </nav>
         </div>
+      ) : (
+        <div className="flex min-h-0 flex-1">
+          {/* Editor + file explorer */}
+          <div className="flex min-w-0 flex-col border-r border-space-700" style={{ width: `${settings.panelSize * 100}%` }}>
+            <FileExplorer onSwitch={ctrl.switchFile} onAdd={ctrl.addFiles} onRemove={ctrl.removeFile} />
+            <CodeEditor onChange={ctrl.onCodeChange} />
+          </div>
 
-        {/* Visualization */}
-        <div ref={graphWrapRef} className="relative min-w-0 flex-1">
-          {viz}
-          {project && project.symbols.size === 0 && (
-            <div className="absolute inset-0 flex items-center justify-center text-[13px] text-slate-500">
-              No symbols detected. Try a supported language (JS/TS/Python).
-            </div>
-          )}
-        </div>
+          {/* Visualization */}
+          <div ref={graphWrapRef} className="relative min-w-0 flex-1">
+            {viz}
+            {project && project.symbols.size === 0 && (
+              <div className="absolute inset-0 flex items-center justify-center text-[13px] text-slate-500">
+                No symbols detected. Try a supported language (JS/TS/Python).
+              </div>
+            )}
+          </div>
 
-        {/* Inspector */}
-        <div className="w-[320px] shrink-0 border-l border-space-700 bg-space-900/40">
-          <Inspector />
+          {/* Inspector */}
+          <div className="w-[320px] shrink-0 overflow-y-auto border-l border-space-700 bg-space-900/40">
+            <Inspector />
+          </div>
         </div>
-      </div>
+      )}
+
 
       {showSettings && <SettingsModal onClose={() => setShowSettings(false)} />}
       {showSearch && <SearchPanel onClose={() => setShowSearch(false)} onSelect={(id) => { setSelectedNodeId(id); setShowSearch(false); }} />}
