@@ -95,6 +95,33 @@ describe('node category mapping', () => {
   });
 });
 
+describe('python graphs keep their structure', () => {
+  const PY = `def greet(name):
+    return "hi " + name
+
+def main():
+    greet("world")
+
+class Animal:
+    def speak(self):
+        return "sound"`;
+
+  it('shows contains edges in the all view (no disconnected nodes)', () => {
+    const p = analyzeFiles([{ path: 'm.py', name: 'm.py', source: PY, language: 'python' }]);
+    const model = buildGraph(p, { view: 'all', filters: { ...DEFAULT_FILTERS }, level: 4 });
+    // The structural `contains` backbone must be present — otherwise Python nodes
+    // appear with no connecting lines.
+    expect(model.edges.some((e) => e.kind === 'contains')).toBe(true);
+    // Every node should be reachable from the graph's edges (no island nodes).
+    const connected = new Set<string>();
+    for (const e of model.edges) {
+      connected.add(e.source);
+      connected.add(e.target);
+    }
+    expect(model.nodes.every((n) => connected.has(n.id))).toBe(true);
+  });
+});
+
 describe('edge visibility per view', () => {
   it('control-flow view excludes data-flow edges', () => {
     expect(edgeVisibleInView({ kind: 'data-flow' } as any, 'control-flow')).toBe(true);

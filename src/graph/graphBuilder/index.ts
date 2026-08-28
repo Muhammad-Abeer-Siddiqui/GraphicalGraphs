@@ -63,7 +63,13 @@ export function buildGraph(project: CodeProject, opts: BuildGraphOptions): Graph
   const edges = project.edges
     .filter((e) => nodeMap.has(e.source) && nodeMap.has(e.target))
     .filter((e) => {
-      if (e.kind === 'contains' && !includeContainsEdges) return false;
+      // `contains` edges are the structural backbone (file→function→body,
+      // class→method, loop→body). They are shown whenever the view's purpose is
+      // structural (`all`, `symbol`) or the caller opts in, and are otherwise
+      // hidden so dedicated views (call-graph, control-flow, …) stay focused.
+      if (e.kind === 'contains') {
+        return includeContainsEdges || view === 'all' || view === 'symbol';
+      }
       return edgeVisibleInView(edgeFromCodeEdge(e), view) || view === 'all';
     })
     .map(edgeFromCodeEdge);
