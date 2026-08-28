@@ -19,7 +19,7 @@ import { buildGraph } from '@/graph/graphBuilder';
 import { buildTrace } from '@/analysis/execution';
 import { SAMPLES, type SampleProject } from '@/samples';
 import type { CodeProject } from '@/types/ir';
-import { detectLanguageFromPath } from '@/analysis/language/detect';
+import { detectLanguageFromPath, detectLanguageFromContent } from '@/analysis/language/detect';
 
 export function useAppController() {
   const project = useStore((s) => s.project);
@@ -119,20 +119,28 @@ export function useAppController() {
     const lang = detectLanguageFromPath(active);
 
     // If the active file isn't in the project yet (e.g. starting from a blank
-    // editor), create it so the analysis actually has source to parse.
+    // editor), create it so the analysis actually has source to parse. When the
+    // filename gives no usable language hint, sniff the content instead — this is
+    // what makes pasted Python/JSON parse correctly instead of as JavaScript.
     let allFiles;
+    let analysisLang: string;
     if (currentFiles.some((f) => f.path === active)) {
       allFiles = currentFiles.map((f) =>
         f.path === active ? { ...f, source: code } : f,
       );
+      analysisLang = lang !== 'unknown' ? lang : detectLanguageFromContent(code);
     } else {
-      allFiles = [...currentFiles, { name: active, path: active, source: code, language: lang }];
+      const detected = lang !== 'unknown' ? lang : detectLanguageFromContent(code);
+      const effective = detected === 'unknown' ? 'javascript' : detected;
+      allFiles = [...currentFiles, { name: active, path: active, source: code, language: effective }];
+      setLanguage(effective);
+      analysisLang = effective;
     }
 
     useStore.setState({ files: allFiles, activeFileName: active });
     autoAnalyze({
       files: allFiles.map(({ name, path, source }) => ({ name, path, source })),
-      language: lang,
+      language: analysisLang,
     });
   }, [autoAnalyze, setCode]);
 

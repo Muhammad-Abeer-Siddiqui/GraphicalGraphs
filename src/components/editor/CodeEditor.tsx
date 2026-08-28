@@ -12,6 +12,7 @@ import {
 } from '@codemirror/view';
 import { StateField, StateEffect, RangeSetBuilder } from '@codemirror/state';
 import { useStore } from '@/store';
+import { SUPPORTED_LANGUAGES } from '@/analysis/language/detect';
 
 /** Effect carrying the currently highlighted symbol range (start/end char offsets). */
 const setHighlight = StateEffect.define<{ start: number; end: number } | null>();
@@ -191,6 +192,7 @@ export function CodeEditor({ onChange }: { onChange?: (code: string) => void }) 
   const selectedNodeId = useStore((s) => s.selectedNodeId);
   const setSelectedNodeId = useStore((s) => s.setSelectedNodeId);
   const fontSize = useStore((s) => s.settings.codeFontSize);
+  const setLanguage = useStore((s) => s.setLanguage);
 
   const cmRef = useRef<ReactCodeMirrorRef>(null);
 
@@ -208,7 +210,24 @@ export function CodeEditor({ onChange }: { onChange?: (code: string) => void }) 
     ];
   }, [language]);
 
-  // Push the selected symbol's range into the editor whenever selection changes.
+  const onLanguageChange = useCallback(
+    (next: string) => {
+      setLanguage(next);
+      const name = useStore.getState().activeFileName;
+      const ext = next === 'python' ? '.py' : next === 'json' ? '.json' : '.js';
+      const base = name.replace(/\.(js|jsx|ts|tsx|mjs|cjs|py|json)$/i, '') || 'main';
+      const newName = base + ext;
+      const current = useStore.getState().files;
+      const updated = current.map((f) =>
+        f.path === name ? { ...f, name: newName, path: newName, language: next } : f,
+      );
+      useStore.setState({ files: updated, activeFileName: newName });
+      // Re-run analysis through the existing onChange flow (language is now
+      // derived from the renamed extension, so detection agrees with the choice).
+      onChange?.(useStore.getState().code);
+    },
+    [setLanguage, onChange],
+  );
   useEffect(() => {
     const view = cmRef.current?.view;
     if (!view || !project || !selectedNodeId) {
@@ -250,9 +269,18 @@ export function CodeEditor({ onChange }: { onChange?: (code: string) => void }) 
       <div className="flex items-center justify-between border-b border-space-700 px-3 py-1.5">
         <div className="flex items-center gap-2 text-[12px] text-slate-300">
           <span className="font-mono text-slate-200">{activeFileName}</span>
-          <span className="rounded bg-space-700 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-slate-400">
-            {language}
-          </span>
+          <select
+            value={language}
+            onChange={(e) => onLanguageChange(e.target.value)}
+            className="rounded border border-space-600 bg-space-800 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-slate-300 outline-none hover:border-space-500 focus:border-plasma-blue"
+            title="Select language"
+          >
+            {SUPPORTED_LANGUAGES.map((lang) => (
+              <option key={lang} value={lang}>
+                {lang}
+              </option>
+            ))}
+          </select>
         </div>
         <span className="text-[10px] text-slate-500">{code.split('\n').length} lines</span>
       </div>
