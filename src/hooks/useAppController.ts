@@ -114,12 +114,22 @@ export function useAppController() {
   /** Called by the editor when the user types — debounced re-parse of the whole project. */
   const onCodeChange = useCallback((code: string) => {
     setCode(code);
-    const active = useStore.getState().activeFileName;
-    const allFiles = useStore.getState().files.map((file) =>
-      file.path === active ? { ...file, source: code } : file,
-    );
-    useStore.setState({ files: allFiles });
+    const active = useStore.getState().activeFileName || 'main.js';
+    const currentFiles = useStore.getState().files;
     const lang = detectLanguageFromPath(active);
+
+    // If the active file isn't in the project yet (e.g. starting from a blank
+    // editor), create it so the analysis actually has source to parse.
+    let allFiles;
+    if (currentFiles.some((f) => f.path === active)) {
+      allFiles = currentFiles.map((f) =>
+        f.path === active ? { ...f, source: code } : f,
+      );
+    } else {
+      allFiles = [...currentFiles, { name: active, path: active, source: code, language: lang }];
+    }
+
+    useStore.setState({ files: allFiles, activeFileName: active });
     autoAnalyze({
       files: allFiles.map(({ name, path, source }) => ({ name, path, source })),
       language: lang,

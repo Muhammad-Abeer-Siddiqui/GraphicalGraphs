@@ -77,6 +77,14 @@ body {
   display: none;
 }
 
+/* Inline "ghost text" autocomplete preview — faint, non-interactive suggestion */
+.cm-ghost-text {
+  opacity: 0.4;
+  color: #a6b3d6;
+  pointer-events: none;
+  font-style: italic;
+}
+
 /* Remove number input spinners */
 input[type='range'] {
   -webkit-appearance: none;

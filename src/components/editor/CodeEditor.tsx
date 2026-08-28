@@ -3,7 +3,13 @@ import CodeMirror, { type ReactCodeMirrorRef } from '@uiw/react-codemirror';
 import { javascript } from '@codemirror/lang-javascript';
 import { python } from '@codemirror/lang-python';
 import { oneDark } from '@codemirror/theme-one-dark';
-import { EditorView, Decoration, type DecorationSet, type ViewUpdate } from '@codemirror/view';
+import {
+  EditorView,
+  Decoration,
+  WidgetType,
+  type DecorationSet,
+  type ViewUpdate,
+} from '@codemirror/view';
 import { StateField, StateEffect, RangeSetBuilder } from '@codemirror/state';
 import { useStore } from '@/store';
 
@@ -38,6 +44,144 @@ const highlightField = StateField.define<DecorationSet>({
   provide: (f) => EditorView.decorations.from(f),
 });
 
+// ---------------------------------------------------------------------------
+// Inline "ghost text" autocomplete
+//
+// After the cursor sits at the end of a word of 3+ letters, we look for the most
+// likely full word (from the document's own tokens + language keywords) that
+// starts the same way and render the remaining letters as a faint preview right
+// after the cursor. Pressing Shift accepts the preview; any other key leaves it
+// alone so the user can keep typing their own word.
+// ---------------------------------------------------------------------------
+
+type Ghost = { from: number; text: string } | null;
+
+const KEYWORDS: Record<string, string[]> = {
+  javascript: [
+    'const', 'let', 'var', 'function', 'return', 'await', 'async', 'import', 'export',
+    'default', 'class', 'extends', 'new', 'this', 'typeof', 'instanceof', 'switch',
+    'case', 'break', 'continue', 'for', 'while', 'do', 'try', 'catch', 'finally',
+    'throw', 'void', 'null', 'undefined', 'number', 'string', 'boolean', 'object',
+    'Promise', 'Array', 'Map', 'Set', 'console', 'document', 'window', 'interface', 'type',
+  ],
+  python: [
+    'def', 'return', 'class', 'import', 'from', 'with', 'for', 'while', 'if', 'elif',
+    'else', 'try', 'except', 'finally', 'raise', 'lambda', 'yield', 'async', 'await',
+    'None', 'True', 'False', 'and', 'or', 'not', 'in', 'is', 'pass', 'break', 'continue',
+    'print', 'range', 'len', 'self', 'list', 'dict', 'str', 'int', 'float',
+  ],
+};
+
+// Cache the word-frequency map per document so we don't re-scan on every keystroke.
+let dictCacheDoc: unknown = null;
+let dictCacheLang = '';
+let dictCache: Map<string, number> | null = null;
+
+function getDict(doc: { toString(): string }, language: string): Map<string, number> {
+  if (dictCacheDoc === doc && dictCacheLang === language && dictCache) return dictCache;
+  const counts = new Map<string, number>();
+  const text = doc.toString();
+  const re = /[A-Za-z_$][A-Za-z0-9_$]*/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) {
+    const w = m[0];
+    if (w.length >= 3) counts.set(w, (counts.get(w) ?? 0) + 1);
+  }
+  for (const kw of KEYWORDS[language] ?? KEYWORDS.javascript) {
+    if (kw.length >= 3) counts.set(kw, Math.max(counts.get(kw) ?? 0, 1));
+  }
+  dictCacheDoc = doc;
+  dictCacheLang = language;
+  dictCache = counts;
+  return counts;
+}
+
+function computeGhost(doc: any, pos: number): Ghost {
+  const line = doc.lineAt(pos);
+  const before = line.text.slice(0, pos - line.from);
+  const m = before.match(/[A-Za-z_$][A-Za-z0-9_$]*$/);
+  if (!m) return null;
+  const partial = m[0];
+  if (partial.length < 3) return null;
+  // Don't suggest in the middle of an existing word.
+  const after = doc.sliceString(pos, pos + 1);
+  if (after && /[A-Za-z0-9_$]/.test(after)) return null;
+
+  const language = useStore.getState().language;
+  const counts = getDict(doc, language);
+  let best: string | null = null;
+  let bestScore = -Infinity;
+  for (const [w, c] of counts) {
+    if (w.startsWith(partial) && w.length > partial.length) {
+      // Prefer frequent words, then shorter completions.
+      const score = c * 1000 - w.length;
+      if (score > bestScore) {
+        bestScore = score;
+        best = w;
+      }
+    }
+  }
+  if (!best) return null;
+  return { from: pos, text: best.slice(partial.length) };
+}
+
+class GhostWidget extends WidgetType {
+  constructor(readonly text: string) {
+    super();
+  }
+  eq(other: GhostWidget) {
+    return other.text === this.text;
+  }
+  toDOM() {
+    const span = document.createElement('span');
+    span.className = 'cm-ghost-text';
+    span.textContent = this.text;
+    return span;
+  }
+  ignoreEvent() {
+    return true;
+  }
+}
+
+function ghostDeco(g: { from: number; text: string }) {
+  return Decoration.set([
+    Decoration.widget({ widget: new GhostWidget(g.text), side: 1 }).range(g.from),
+  ]);
+}
+
+const ghostField = StateField.define<Ghost>({
+  create() {
+    return null;
+  },
+  update(value, tr) {
+    const sel = tr.state.selection.main;
+    if (!sel.empty) return null;
+    const g = computeGhost(tr.state.doc, sel.from);
+    if (!g && !value) return null;
+    if (g && value && g.text === value.text && g.from === value.from) return value;
+    return g;
+  },
+  provide: (f) => EditorView.decorations.from(f, (v) => (v ? ghostDeco(v) : Decoration.none)),
+});
+
+/** Accept the visible ghost text when Shift is pressed (but let Shift+letter pass through). */
+const acceptGhostOnShift = EditorView.domEventHandlers({
+  keydown(e, view) {
+    if (e.key === 'Shift' && !e.repeat) {
+      const g = view.state.field(ghostField, false);
+      if (g && g.text) {
+        e.preventDefault();
+        view.dispatch({
+          changes: { from: g.from, insert: g.text },
+          selection: { anchor: g.from + g.text.length },
+        });
+        return true;
+      }
+    }
+    return false;
+  },
+});
+
 export function CodeEditor({ onChange }: { onChange?: (code: string) => void }) {
   const code = useStore((s) => s.code);
   const language = useStore((s) => s.language);
@@ -55,7 +199,13 @@ export function CodeEditor({ onChange }: { onChange?: (code: string) => void }) 
       language === 'python'
         ? python()
         : javascript({ jsx: true, typescript: language === 'typescript' });
-    return [langExt, EditorView.lineWrapping, highlightField];
+    return [
+      langExt,
+      EditorView.lineWrapping,
+      highlightField,
+      ghostField,
+      acceptGhostOnShift,
+    ];
   }, [language]);
 
   // Push the selected symbol's range into the editor whenever selection changes.
