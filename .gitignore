@@ -1,0 +1,41 @@
+# dependencies
+node_modules
+.pnp
+.pnp.js
+
+# build output
+dist
+dist-ssr
+*.local
+
+# logs
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.log
+
+# editor / OS
+.vscode/*
+!.vscode/extensions.json
+.idea
+.DS_Store
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+
+# coverage
+coverage
+*.lcov
+
+# TypeScript build info
+*.tsbuildinfo
+
+# local agent / tooling metadata
+.claude
+
+# env (none required — CodeMind 3D runs fully client-side)
+.env
+.env.*
