@@ -93,6 +93,73 @@ input[type='range'] {
   cursor: pointer;
 }
 
+/*
+ * Settings range slider (.settings-range).
+ * The global rule above strips the native track; we recreate it here so the
+ * control is a complete, recognizable range input (muted track + accent fill
+ * + circular thumb) in both Chromium and Firefox.
+ *
+ * The accent fill is painted as an inline linear-gradient on the element
+ * background (computed from the current value), and the runnable track is made
+ * transparent so that gradient shows through. The thumb is styled explicitly.
+ */
+.settings-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 20px;            /* generous vertical hit area */
+  border-radius: 999px;
+  background: rgba(120, 150, 255, 0.18); /* default; overridden inline by gradient */
+  outline: none;
+  cursor: pointer;
+}
+/* Chromium track */
+.settings-range::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 999px;
+  background: transparent; /* let the element's gradient fill show through */
+}
+/* Firefox track */
+.settings-range::-moz-range-track {
+  height: 6px;
+  border-radius: 999px;
+  background: transparent;
+}
+/* Chromium thumb */
+.settings-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 16px;
+  width: 16px;
+  margin-top: -5px;        /* (6px track - 16px thumb) / 2 → vertically centered */
+  border-radius: 999px;
+  background: #4d7dff;
+  border: 2px solid #d6e2ff;
+  box-shadow: 0 0 6px rgba(77, 125, 255, 0.55);
+  transition: transform 150ms ease, box-shadow 150ms ease;
+}
+/* Firefox thumb */
+.settings-range::-moz-range-thumb {
+  height: 16px;
+  width: 16px;
+  border-radius: 999px;
+  background: #4d7dff;
+  border: 2px solid #d6e2ff;
+  box-shadow: 0 0 6px rgba(77, 125, 255, 0.55);
+  transition: transform 150ms ease, box-shadow 150ms ease;
+}
+/* Hover / focus / active states (shared) */
+.settings-range:hover::-webkit-slider-thumb { transform: scale(1.12); }
+.settings-range:hover::-moz-range-thumb { transform: scale(1.12); }
+.settings-range:focus-visible::-webkit-slider-thumb {
+  box-shadow: 0 0 0 3px rgba(77, 125, 255, 0.4), 0 0 6px rgba(77, 125, 255, 0.55);
+}
+.settings-range:focus-visible::-moz-range-thumb {
+  box-shadow: 0 0 0 3px rgba(77, 125, 255, 0.4), 0 0 6px rgba(77, 125, 255, 0.55);
+}
+.settings-range:active::-webkit-slider-thumb { transform: scale(1.18); }
+.settings-range:active::-moz-range-thumb { transform: scale(1.18); }
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

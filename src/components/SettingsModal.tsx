@@ -60,14 +60,26 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
         <Section icon={<Atom size={13} />} title="Theme">
           <div className="flex gap-2">
             <button
+              type="button"
               onClick={() => setSetting('theme', 'dark')}
-              className={`flex-1 rounded-md py-1.5 text-[12px] ${settings.theme === 'dark' ? 'bg-plasma-blue/20 text-plasma-blue' : 'bg-space-800 text-slate-400'}`}
+              aria-pressed={settings.theme === 'dark'}
+              className={`flex-1 rounded-md border py-1.5 text-[12px] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plasma-blue/60 ${
+                settings.theme === 'dark'
+                  ? 'border-plasma-blue/60 bg-plasma-blue/20 text-plasma-blue'
+                  : 'border-space-600 bg-space-800 text-slate-400 hover:text-slate-200'
+              }`}
             >
               Dark
             </button>
             <button
+              type="button"
               onClick={() => setSetting('theme', 'light')}
-              className={`flex-1 rounded-md py-1.5 text-[12px] ${settings.theme === 'light' ? 'bg-plasma-blue/20 text-plasma-blue' : 'bg-space-800 text-slate-400'}`}
+              aria-pressed={settings.theme === 'light'}
+              className={`flex-1 rounded-md border py-1.5 text-[12px] transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-plasma-blue/60 ${
+                settings.theme === 'light'
+                  ? 'border-plasma-blue/60 bg-plasma-blue/20 text-plasma-blue'
+                  : 'border-space-600 bg-space-800 text-slate-400 hover:text-slate-200'
+              }`}
             >
               Light
             </button>
@@ -94,10 +106,20 @@ function Toggle({ label, checked, onChange }: { label: string; checked: boolean;
     <label className="flex cursor-pointer items-center justify-between text-[12.5px] text-slate-300">
       <span>{label}</span>
       <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        aria-label={label}
         onClick={() => onChange(!checked)}
-        className={`relative h-5 w-9 rounded-full transition-colors ${checked ? 'bg-plasma-blue' : 'bg-space-700'}`}
+        className={`relative h-[22px] w-[40px] shrink-0 rounded-full transition-colors duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-plasma-blue/60 ${
+          checked ? 'bg-plasma-blue' : 'bg-space-700'
+        }`}
       >
-        <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white transition-transform ${checked ? 'translate-x-4' : 'translate-x-0.5'}`} />
+        <span
+          className={`absolute top-1/2 h-[16px] w-[16px] -translate-y-1/2 rounded-full bg-white shadow transition-transform duration-200 ${
+            checked ? 'left-[22px]' : 'left-[3px]'
+          }`}
+        />
       </button>
     </label>
   );
@@ -107,6 +129,9 @@ function RangeRow({ icon, label, value, min, max, step, onChange, format }: {
   icon: React.ReactNode; label: string; value: number; min: number; max: number; step: number;
   onChange: (v: number) => void; format: (v: number) => string;
 }) {
+  // Paint the accent fill from the left edge up to the current thumb position.
+  const pct = Math.max(0, Math.min(1, (value - min) / (max - min)));
+  const fill = `linear-gradient(to right, #4d7dff 0%, #4d7dff ${pct * 100}%, rgba(120,150,255,0.18) ${pct * 100}%, rgba(120,150,255,0.18) 100%)`;
   return (
     <div className="flex items-center justify-between gap-3 text-[12.5px] text-slate-300">
       <span className="flex items-center gap-1.5">{icon} {label}</span>
@@ -117,8 +142,10 @@ function RangeRow({ icon, label, value, min, max, step, onChange, format }: {
           max={max}
           step={step}
           value={value}
+          aria-label={label}
           onChange={(e) => onChange(parseFloat(e.target.value))}
-          className="w-28 accent-plasma-blue"
+          className="settings-range w-28"
+          style={{ background: fill }}
         />
         <span className="w-10 text-right font-mono text-[11px] text-slate-400">{format(value)}</span>
       </div>
