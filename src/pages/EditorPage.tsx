@@ -1,0 +1,292 @@
+/**
+ * Editor + Visualization workspace route (`/editor`).
+ *
+ * This holds the full visualization experience that used to live in App.tsx:
+ * header (with router nav back home), toolbar, graph/editor/inspector panels,
+ * mobile tab bar, execution animation, search/share/export, and the share-link
+ * decoder that runs on mount. Inner modes (2D/3D, focus, abstraction, filters,
+ * search) are component-level features, not routes.
+ */
+
+import { useEffect, useRef, useState, lazy, Suspense } from 'react';
+import { Link } from 'react-router-dom';
+import { useStore } from '@/store';
+import { useAppController } from '@/hooks/useAppController';
+import { useMediaQuery } from '@/hooks/useMediaQuery';
+import { Toolbar } from '@/components/Toolbar';
+import { Inspector } from '@/components/panels/Inspector';
+import { CodeEditor } from '@/components/editor/CodeEditor';
+import { Graph2D } from '@/components/graph/Graph2D';
+import { SettingsModal } from '@/components/SettingsModal';
+import { SearchPanel } from '@/components/SearchPanel';
+import { ExportMenu } from '@/components/ExportMenu';
+import { FileExplorer } from '@/components/FileExplorer';
+import { decodeShare, buildShareUrl, exportJSON, exportPNG } from '@/utils/share';
+import { listFunctions } from '@/analysis/controlFlow';
+import { Play, Loader2, Search, Share2, Maximize2, Home } from 'lucide-react';
+
+// The 3D view pulls in Three.js + R3F, which is heavy; load it only when needed.
+const Graph3D = lazy(() =>
+  import('@/components/graph/Graph3D').then((m) => ({ default: m.Graph3D })),
+);
+
+export function EditorPage() {
+  const project = useStore((s) => s.project);
+  const parsing = useStore((s) => s.parsing);
+  const settings = useStore((s) => s.settings);
+  const focusScopeId = useStore((s) => s.focusScopeId);
+  const setFocusScopeId = useStore((s) => s.setFocusScopeId);
+  const executionTrace = useStore((s) => s.executionTrace);
+  const executionRunning = useStore((s) => s.executionRunning);
+  const executionStepIndex = useStore((s) => s.executionStepIndex);
+  const setExecutionStepIndex = useStore((s) => s.setExecutionStepIndex);
+  const setExecutionRunning = useStore((s) => s.setExecutionRunning);
+  const diagnostics = useStore((s) => s.diagnostics);
+  const selectedNodeId = useStore((s) => s.selectedNodeId);
+  const setSelectedNodeId = useStore((s) => s.setSelectedNodeId);
+
+  const [showSettings, setShowSettings] = useState(false);
+  const [exportAnchor, setExportAnchor] = useState<DOMRect | null>(null);
+  const [showSearch, setShowSearch] = useState(false);
+  const [mobileTab, setMobileTab] = useState<'graph' | 'code' | 'inspector'>('graph');
+  const graphWrapRef = useRef<HTMLDivElement>(null);
+  const isMobile = useMediaQuery('(max-width: 1023px)');
+
+  const ctrl = useAppController();
+
+  // On mount: if there's a shared-code hash, load it; otherwise make sure the
+  // workspace is never empty (load the first built-in sample as a starting point).
+  useEffect(() => {
+    const payload = decodeShare(window.location.hash);
+    if (payload && payload.files.length) {
+      ctrl.addFiles(payload.files.map((f) => ({ name: f.name || f.path, source: f.source })));
+      if (payload.settings) {
+        for (const [k, v] of Object.entries(payload.settings)) {
+          useStore.getState().setSetting(k as any, v as any);
+        }
+      }
+    } else if (!useStore.getState().project) {
+      ctrl.loadSample(ctrl.samples[0]);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Execution animation loop.
+  useEffect(() => {
+    if (!executionRunning || !executionTrace) return;
+    const stepMs = 900 / Math.max(0.25, settings.animationSpeed);
+    const id = window.setTimeout(() => {
+      const cur = useStore.getState().executionStepIndex;
+      const total = executionTrace.steps.length;
+      if (cur + 1 >= total) {
+        setExecutionRunning(false);
+      } else {
+        setExecutionStepIndex(cur + 1);
+      }
+    }, stepMs);
+    return () => window.clearTimeout(id);
+  }, [executionRunning, executionStepIndex, executionTrace, settings.animationSpeed, setExecutionRunning, setExecutionStepIndex]);
+
+  // On mobile, surface the Inspector automatically when a node gets selected
+  // (e.g. tapping a node or picking a search result) so details are visible.
+  useEffect(() => {
+    if (isMobile && selectedNodeId) setMobileTab('inspector');
+  }, [selectedNodeId, isMobile]);
+
+  const startExecution = () => {
+    if (executionTrace) {
+      setExecutionRunning(true);
+    } else if (project) {
+      const id = selectedNodeId ?? listFunctions(project)[0]?.id;
+      if (id) {
+        ctrl.runExecution(id);
+        useStore.getState().setExecutionRunning(true);
+      }
+    }
+  };
+
+  const handleExportClick = (e: React.MouseEvent) => {
+    setExportAnchor((e.currentTarget as HTMLElement).getBoundingClientRect());
+  };
+
+  const handleShare = () => {
+    const files = useStore.getState().files;
+    const payload = { v: 1 as const, files, settings: { graphView: settings.graphView, layout: settings.layout, abstraction: settings.abstraction } };
+    const url = buildShareUrl(payload);
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(url).then(
+        () => alert('Share link copied to clipboard!'),
+        () => window.prompt('Copy this share link:', url),
+      );
+    } else {
+      window.prompt('Copy this share link:', url);
+    }
+  };
+
+  const handleExport = (kind: 'png' | 'json') => {
+    const p = useStore.getState().project;
+    if (kind === 'json' && p) {
+      exportJSON(p, settings);
+    } else if (kind === 'png' && graphWrapRef.current) {
+      exportPNG(graphWrapRef.current, 'codemind.png');
+    }
+    setExportAnchor(null);
+  };
+
+  const viz = settings.viewMode === '3d' ? (
+    <Suspense fallback={<div className="flex h-full items-center justify-center text-[13px] text-slate-500">Loading 3D view…</div>}>
+      <Graph3D />
+    </Suspense>
+  ) : (
+    <Graph2D />
+  );
+
+  const editorPanel = (
+    <div className="flex h-full min-h-0 flex-col">
+      <FileExplorer onSwitch={ctrl.switchFile} onAdd={ctrl.addFiles} onRemove={ctrl.removeFile} />
+      <CodeEditor onChange={ctrl.onCodeChange} />
+    </div>
+  );
+
+  const inspectorPanel = (
+    <div className="h-full w-full overflow-y-auto">
+      <Inspector />
+    </div>
+  );
+
+  const noSymbolsOverlay = project && project.symbols.size === 0 && (
+    <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-4 text-center text-[13px] text-slate-500">
+      No symbols detected. Try a supported language (JS/TS/Python).
+    </div>
+  );
+
+  const renderMobileTab = () => {
+    if (mobileTab === 'code') return editorPanel;
+    if (mobileTab === 'inspector') return inspectorPanel;
+    return (
+      <div ref={graphWrapRef} className="relative h-full w-full">
+        {viz}
+        {noSymbolsOverlay}
+      </div>
+    );
+  };
+
+  return (
+    <div className="cosmic-bg flex h-full flex-col">
+      <header className="flex items-center justify-between border-b border-space-700 bg-space-900/80 px-4 py-2 backdrop-blur">
+        <div className="flex items-center gap-2">
+          <Link
+            to="/"
+            title="Home"
+            className="flex items-center gap-2 hover:opacity-90"
+          >
+            <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-plasma-blue to-plasma-violet text-white shadow-glow">
+              <Play size={14} />
+            </div>
+            <span className="text-[15px] font-semibold tracking-tight text-slate-100 hover:text-white">
+              CodeMind<span className="text-plasma-blue">3D</span>
+            </span>
+          </Link>
+          <Link
+            to="/"
+            className="ml-1 hidden items-center gap-1 rounded-full border border-space-600 px-2 py-0.5 text-[11px] text-slate-400 transition-colors hover:border-plasma-blue/40 hover:text-plasma-blue sm:flex"
+            title="Back to home"
+          >
+            <Home size={11} /> Home
+          </Link>
+          {focusScopeId && (
+            <span className="ml-2 flex items-center gap-1 rounded-full bg-plasma-violet/15 px-2 py-0.5 text-[11px] text-plasma-violet">
+              Focus mode
+              <button onClick={() => setFocusScopeId(null)} className="ml-1 text-plasma-violet/70 hover:text-white">✕</button>
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-1.5 sm:gap-2">
+          <button
+            onClick={startExecution}
+            disabled={!project}
+            className="flex items-center gap-1.5 rounded-lg bg-plasma-violet/20 px-2.5 py-1.5 text-[12px] font-medium text-plasma-violet hover:bg-plasma-violet/30 disabled:opacity-40 sm:px-3"
+            title="Run execution animation"
+          >
+            <Play size={13} /> <span className="hidden sm:inline">Run</span>
+          </button>
+          <button onClick={() => setShowSearch(true)} className="flex items-center gap-1.5 rounded-lg border border-space-600 px-2.5 py-1.5 text-[12px] text-slate-300 hover:bg-space-700 sm:px-3" title="Search">
+            <Search size={13} /> <span className="hidden sm:inline">Search</span>
+          </button>
+          <button onClick={handleShare} className="flex items-center gap-1.5 rounded-lg border border-space-600 px-2.5 py-1.5 text-[12px] text-slate-300 hover:bg-space-700 sm:px-3" title="Share link">
+            <Share2 size={13} /> <span className="hidden sm:inline">Share</span>
+          </button>
+          <button onClick={handleExportClick} className="flex items-center gap-1.5 rounded-lg border border-space-600 px-2.5 py-1.5 text-[12px] text-slate-300 hover:bg-space-700 sm:px-3" title="Export PNG/JSON">
+            <Maximize2 size={13} /> <span className="hidden sm:inline">Export</span>
+          </button>
+        </div>
+      </header>
+
+      <Toolbar onExport={handleExportClick} onShare={handleShare} onSettings={() => setShowSettings(true)} />
+
+      {parsing && (
+        <div className="flex items-center gap-2 border-b border-space-800 bg-space-900/60 px-4 py-1 text-[11px] text-slate-400">
+          <Loader2 size={12} className="animate-spin" /> Analyzing…
+        </div>
+      )}
+
+      {/* Diagnostics banner */}
+      {diagnostics.some((d) => d.level === 'error') && (
+        <div className="border-b border-plasma-pink/40 bg-plasma-pink/10 px-4 py-1 text-[11px] text-plasma-pink">
+          {diagnostics.filter((d) => d.level === 'error').slice(0, 2).map((d, i) => (
+            <div key={i}>⚠ {d.message}</div>
+          ))}
+        </div>
+      )}
+
+      {isMobile ? (
+        <div className="flex min-h-0 flex-1 flex-col">
+          <div className="relative min-h-0 flex-1">{renderMobileTab()}</div>
+          <nav className="flex shrink-0 border-t border-space-700 bg-space-900/90">
+            {(['graph', 'code', 'inspector'] as const).map((tab) => (
+              <button
+                key={tab}
+                onClick={() => setMobileTab(tab)}
+                className={`flex-1 border-t-2 py-3 text-[13px] font-medium capitalize transition-colors ${
+                  mobileTab === tab
+                    ? 'border-plasma-blue text-plasma-blue'
+                    : 'border-transparent text-slate-400'
+                }`}
+              >
+                {tab}
+              </button>
+            ))}
+          </nav>
+        </div>
+      ) : (
+        <div className="flex min-h-0 flex-1">
+          {/* Editor + file explorer */}
+          <div className="flex min-w-0 flex-col border-r border-space-700" style={{ width: `${settings.panelSize * 100}%` }}>
+            <FileExplorer onSwitch={ctrl.switchFile} onAdd={ctrl.addFiles} onRemove={ctrl.removeFile} />
+            <CodeEditor onChange={ctrl.onCodeChange} />
+          </div>
+
+          {/* Visualization */}
+          <div ref={graphWrapRef} className="relative min-w-0 flex-1">
+            {viz}
+            {project && project.symbols.size === 0 && (
+              <div className="absolute inset-0 flex items-center justify-center text-[13px] text-slate-500">
+                No symbols detected. Try a supported language (JS/TS/Python).
+              </div>
+            )}
+          </div>
+
+          {/* Inspector */}
+          <div className="w-[320px] shrink-0 overflow-y-auto border-l border-space-700 bg-space-900/40">
+            <Inspector />
+          </div>
+        </div>
+      )}
+
+
+      {showSettings && <SettingsModal onClose={() => setShowSettings(false)} />}
+      {showSearch && <SearchPanel onClose={() => setShowSearch(false)} onSelect={(id) => { setSelectedNodeId(id); setShowSearch(false); }} />}
+      {exportAnchor && <ExportMenu anchor={exportAnchor} onClose={() => setExportAnchor(null)} onPick={handleExport} />}
+    </div>
+  );
+}

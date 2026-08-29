@@ -10,7 +10,9 @@ export default defineConfig({
       '@': path.resolve(__dirname, 'src'),
     },
   },
-  base: './',
+  // Absolute base so deep-linked routes like `/editor` resolve their assets
+  // correctly on refresh (vercel.json rewrites everything to the SPA index).
+  base: '/',
   build: {
     target: 'es2021',
     chunkSizeWarningLimit: 1500,

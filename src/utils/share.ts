@@ -49,7 +49,9 @@ export function decodeShare(hash: string): SharePayload | null {
 
 export function buildShareUrl(payload: SharePayload): string {
   const code = encodeShare(payload);
-  const base = typeof window !== 'undefined' ? window.location.origin + window.location.pathname : '';
+  // Always root the link at /editor so the share decoder (which lives on the
+  // editor route) runs on open, regardless of which route generated the link.
+  const base = typeof window !== 'undefined' ? window.location.origin + '/editor' : '';
   return `${base}#share=${code}`;
 }
 
