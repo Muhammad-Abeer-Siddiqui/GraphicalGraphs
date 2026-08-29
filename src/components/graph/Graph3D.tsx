@@ -127,10 +127,12 @@ function Scene() {
 }
 
 export function Graph3D() {
+  const theme = useStore((s) => s.settings.theme);
+  const bg = theme === 'light' ? '#eef2f8' : '#05060c';
   return (
     <div className="h-full w-full">
       <Canvas camera={{ position: [0, 0, 18], fov: 55 }} dpr={[1, 2]}>
-        <color attach="background" args={['#05060c']} />
+        <color attach="background" args={[bg]} />
         <Scene />
       </Canvas>
     </div>

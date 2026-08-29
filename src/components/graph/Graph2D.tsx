@@ -156,7 +156,7 @@ function Graph2DInner() {
         className="!bg-transparent"
       >
         {settings.showGrid && (
-          <Background variant={BackgroundVariant.Dots} gap={40} size={1} color="#1b2440" />
+          <Background variant={BackgroundVariant.Dots} gap={40} size={1} color="var(--grid-dot)" />
         )}
         <Controls
           className="!border-space-600 !bg-space-850/90 !shadow-glow"
@@ -166,7 +166,7 @@ function Graph2DInner() {
           pannable
           zoomable
           nodeColor={minimapColor}
-          maskColor="rgba(5,6,12,0.7)"
+          maskColor="var(--canvas-mask)"
           className="!bg-space-900/80 !border !border-space-600 hidden sm:block rounded-lg overflow-hidden"
           style={{ width: 160, height: 110 }}
         />

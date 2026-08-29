@@ -12,6 +12,7 @@ import {
 } from '@codemirror/view';
 import { StateField, StateEffect, RangeSetBuilder } from '@codemirror/state';
 import { useStore } from '@/store';
+import { defaultLightThemeOption } from '@uiw/react-codemirror';
 import { SUPPORTED_LANGUAGES } from '@/analysis/language/detect';
 
 /** Effect carrying the currently highlighted symbol range (start/end char offsets). */
@@ -192,6 +193,7 @@ export function CodeEditor({ onChange }: { onChange?: (code: string) => void }) 
   const selectedNodeId = useStore((s) => s.selectedNodeId);
   const setSelectedNodeId = useStore((s) => s.setSelectedNodeId);
   const fontSize = useStore((s) => s.settings.codeFontSize);
+  const editorTheme = useStore((s) => s.settings.theme);
   const setLanguage = useStore((s) => s.setLanguage);
 
   const cmRef = useRef<ReactCodeMirrorRef>(null);
@@ -288,7 +290,7 @@ export function CodeEditor({ onChange }: { onChange?: (code: string) => void }) 
         <CodeMirror
           ref={cmRef}
           value={code}
-          theme={oneDark}
+          theme={editorTheme === 'light' ? defaultLightThemeOption : oneDark}
           extensions={extensions}
           onChange={(val) => {
             setCode(val);

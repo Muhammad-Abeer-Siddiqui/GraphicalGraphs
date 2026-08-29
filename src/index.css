@@ -2,8 +2,105 @@
 @tailwind components;
 @tailwind utilities;
 
-:root {
+/*
+ * Theme tokens. Every `space-*` / `slate-*` / `plasma-*` Tailwind utility reads
+ * from these CSS variables (wired up in tailwind.config.js with <alpha-value>),
+ * so remapping the variables under [data-theme='light'] rethemes the entire
+ * chrome at once. Values are space-separated RGB triplets for rgb(var() / a).
+ */
+:root,
+:root[data-theme='dark'] {
   color-scheme: dark;
+
+  /* space — the app / panels / chrome surfaces */
+  --space-950: 5 6 12;     /* #05060c */
+  --space-900: 8 10 20;    /* #080a14 */
+  --space-850: 11 14 26;   /* #0b0e1a */
+  --space-800: 15 19 34;   /* #0f1322 */
+  --space-700: 22 27 46;   /* #161b2e */
+  --space-600: 30 37 64;   /* #1e2540 */
+  --space-500: 56 67 100;  /* #384364 */
+  --space-400: 92 104 142; /* #5c688e */
+
+  /* slate — text scale, light→dark */
+  --slate-50: 248 250 252;
+  --slate-100: 241 245 249;
+  --slate-200: 226 232 240;
+  --slate-300: 203 213 225;
+  --slate-400: 148 163 184;
+  --slate-500: 100 116 139;
+  --slate-600: 71 85 105;
+  --slate-700: 51 65 85;
+  --slate-800: 30 41 59;
+  --slate-900: 15 23 42;
+
+  /* plasma — accent hues */
+  --plasma-cyan: 56 232 255;
+  --plasma-blue: 77 125 255;
+  --plasma-violet: 160 107 255;
+  --plasma-pink: 255 95 208;
+  --plasma-green: 70 240 160;
+  --plasma-amber: 255 194 75;
+  --plasma-red: 255 93 108;
+  --plasma-yellow: 255 224 102;
+
+  /* chrome tokens used outside Tailwind */
+  --cosmic-base: #05060c;
+  --glass-fill: rgba(15, 19, 34, 0.62);
+  --glass-border: rgba(120, 150, 255, 0.14);
+  --glass-strong-fill: rgba(11, 14, 26, 0.85);
+  --glass-strong-border: rgba(120, 150, 255, 0.18);
+  --grid-line: rgba(120, 150, 255, 0.05);
+  --grid-dot: #1b2440;
+  --canvas-mask: rgba(5, 6, 12, 0.7);
+  --scroll-thumb: rgba(120, 150, 255, 0.3);
+  --scroll-thumb-hover: rgba(120, 150, 255, 0.45);
+}
+
+/* Light theme: remap the same variables. The plasma accent hues stay vivid
+ * enough to read on white; chrome surfaces become light; text darkens. */
+:root[data-theme='light'] {
+  color-scheme: light;
+
+  --space-950: 248 250 252; /* #f8fafc */
+  --space-900: 237 242 248; /* #edf2f8 */
+  --space-850: 244 247 251; /* #f4f7fb */
+  --space-800: 255 255 255; /* #ffffff */
+  --space-700: 226 232 240; /* #e2e8f0 */
+  --space-600: 203 213 225; /* #cbd5e1 */
+  --space-500: 148 163 184; /* #94a3b8 */
+  --space-400: 100 116 139; /* #64748b */
+
+  --slate-50: 15 23 42;
+  --slate-100: 30 41 59;
+  --slate-200: 51 65 85;
+  --slate-300: 71 85 105;
+  --slate-400: 100 116 139;
+  --slate-500: 71 85 105;
+  --slate-600: 51 65 85;
+  --slate-700: 30 41 59;
+  --slate-800: 15 23 42;
+  --slate-900: 2 6 23;
+
+  --plasma-cyan: 14 165 190;
+  --plasma-blue: 47 97 235;
+  --plasma-violet: 124 58 237;
+  --plasma-pink: 219 39 170;
+  --plasma-green: 16 160 100;
+  --plasma-amber: 200 130 10;
+  --plasma-red: 220 38 60;
+  --plasma-yellow: 180 140 0;
+
+  --cosmic-base: #eef2f8;
+  --glass-fill: rgba(255, 255, 255, 0.72);
+  --glass-border: rgba(30, 41, 59, 0.12);
+  --glass-strong-fill: rgba(255, 255, 255, 0.88);
+  --glass-strong-border: rgba(30, 41, 59, 0.16);
+  --grid-line: rgba(30, 41, 59, 0.05);
+  --grid-dot: #c4d0e0;
+  --canvas-mask: rgba(238, 242, 248, 0.7);
+  --scroll-thumb: rgba(30, 41, 59, 0.3);
+  --scroll-thumb-hover: rgba(30, 41, 59, 0.5);
 }
 
 html,
@@ -14,11 +111,12 @@ body,
 }
 
 body {
-  background: #05060c;
-  color: #e6ebff;
+  background: var(--cosmic-base);
+  color: rgb(var(--slate-100));
   font-family: 'Inter', ui-sans-serif, system-ui, sans-serif;
   overflow: hidden;
   -webkit-font-smoothing: antialiased;
+  transition: background-color 200ms ease, color 200ms ease;
 }
 
 /* Subtle starfield / grid background shared across app */
@@ -27,46 +125,46 @@ body {
     radial-gradient(1200px 800px at 15% -10%, rgba(77, 125, 255, 0.12), transparent 60%),
     radial-gradient(1000px 700px at 110% 10%, rgba(160, 107, 255, 0.1), transparent 55%),
     radial-gradient(900px 600px at 50% 120%, rgba(56, 232, 255, 0.08), transparent 60%),
-    #05060c;
+    var(--cosmic-base);
 }
 
 .grid-overlay {
   background-image:
-    linear-gradient(rgba(120, 150, 255, 0.05) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(120, 150, 255, 0.05) 1px, transparent 1px);
+    linear-gradient(var(--grid-line) 1px, transparent 1px),
+    linear-gradient(90deg, var(--grid-line) 1px, transparent 1px);
   background-size: 40px 40px;
 }
 
 /* Glass panels */
 .glass {
-  background: rgba(15, 19, 34, 0.62);
+  background: var(--glass-fill);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(120, 150, 255, 0.14);
+  border: 1px solid var(--glass-border);
 }
 
 .glass-strong {
-  background: rgba(11, 14, 26, 0.85);
+  background: var(--glass-strong-fill);
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
-  border: 1px solid rgba(120, 150, 255, 0.18);
+  border: 1px solid var(--glass-strong-border);
 }
 
 /* Thin scrollbars */
 * {
   scrollbar-width: thin;
-  scrollbar-color: rgba(120, 150, 255, 0.3) transparent;
+  scrollbar-color: var(--scroll-thumb) transparent;
 }
 *::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 *::-webkit-scrollbar-thumb {
-  background: rgba(120, 150, 255, 0.25);
+  background: var(--scroll-thumb);
   border-radius: 8px;
 }
 *::-webkit-scrollbar-thumb:hover {
-  background: rgba(120, 150, 255, 0.45);
+  background: var(--scroll-thumb-hover);
 }
 
 /* React Flow theme overrides */

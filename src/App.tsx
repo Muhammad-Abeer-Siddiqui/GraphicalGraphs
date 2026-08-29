@@ -11,12 +11,30 @@
  * and Vercel SPA fallback are all handled by React Router + vercel.json.
  */
 
+import { useEffect } from 'react';
 import { Routes, Route } from 'react-router-dom';
+import { useStore } from '@/store';
 import { HomePage } from '@/pages/HomePage';
 import { EditorPage } from '@/pages/EditorPage';
 import { NotFound } from '@/pages/NotFound';
 
+/**
+ * Reflects `settings.theme` onto the document root as a `data-theme` attribute.
+ * All chrome colors (tailwind `space`/`slate`/`plasma` palettes + the `.glass` /
+ * `.cosmic-bg` chrome tokens) are remapped under `:root[data-theme='light']`,
+ * so flipping the attribute rethemes the whole app without touching components.
+ */
+function useThemeAttribute() {
+  const theme = useStore((s) => s.settings.theme);
+  useEffect(() => {
+    const root = document.documentElement;
+    root.setAttribute('data-theme', theme);
+    return () => root.removeAttribute('data-theme');
+  }, [theme]);
+}
+
 export default function App() {
+  useThemeAttribute();
   return (
     <Routes>
       <Route path="/" element={<HomePage />} />

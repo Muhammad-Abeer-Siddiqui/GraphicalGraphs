@@ -11,6 +11,7 @@ import type { CodeProject } from '@/types/ir';
 import type { GraphView, GraphLayout, ViewMode, NodeFilterKind } from '@/types/graph';
 import type { AbstractionLevel } from '@/graph/graphBuilder';
 import type { AppSettings } from '@/store/settings';
+import { useStore } from '@/store';
 
 export interface SharePayload {
   v: 1;
@@ -90,8 +91,10 @@ function downloadBlob(blob: Blob, filename: string) {
 export async function exportPNG(node: HTMLElement, filename = 'codemind.png') {
   // Lazy import html-to-image to keep it out of the main bundle if unused.
   const { toPng } = await import('html-to-image');
+  // Match the on-screen canvas background for the active theme.
+  const theme = useStore.getState().settings.theme;
   const dataUrl = await toPng(node, {
-    backgroundColor: '#05060c',
+    backgroundColor: theme === 'light' ? '#eef2f8' : '#05060c',
     pixelRatio: 2,
     cacheBust: true,
   });
