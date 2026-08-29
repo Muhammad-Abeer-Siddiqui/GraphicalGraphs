@@ -111,6 +111,11 @@ export function useAppController() {
     analyze([{ name: fileName, path: fileName, source: code }]);
   }, [analyze, setFiles, setCode, setLanguage, setActiveFileName, setSelectedNodeId, setExecutionTrace, setExecutionStepIndex]);
 
+  /** Start a truly blank editor — no sample, no graph. */
+  const startBlank = useCallback(() => {
+    useStore.getState().reset();
+  }, []);
+
   /** Called by the editor when the user types — debounced re-parse of the whole project. */
   const onCodeChange = useCallback((code: string) => {
     setCode(code);
@@ -223,6 +228,7 @@ export function useAppController() {
     analyze,
     loadSample,
     loadCode,
+    startBlank,
     onCodeChange,
     rebuildGraph,
     runExecution,

@@ -126,9 +126,13 @@ export const useStore = create<AppState>((set) => ({
       diagnostics: [],
       selectedNodeId: null,
       hoveredNodeId: null,
+      selectedEdgeId: null,
       focusScopeId: null,
       searchQuery: '',
       searchResults: [],
       files: [],
+      code: '',
+      language: 'javascript',
+      activeFileName: 'main.js',
     }),
 }));

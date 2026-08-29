@@ -24,7 +24,7 @@ export function HomePage() {
         ctrl.loadSample(s);
         goEditor();
       }}
-      onClose={() => goEditor()}
+      onClose={() => { ctrl.startBlank(); goEditor(); }}
       onFiles={(files) => {
         ctrl.addFiles(files);
         goEditor();

@@ -54,8 +54,9 @@ export function EditorPage() {
 
   const ctrl = useAppController();
 
-  // On mount: if there's a shared-code hash, load it; otherwise make sure the
-  // workspace is never empty (load the first built-in sample as a starting point).
+  // On mount: if there's a shared-code hash, load it. Otherwise leave the
+  // workspace exactly as it is — a blank editor stays blank (no auto sample),
+  // and navigating from Home preserves whatever sample was picked there.
   useEffect(() => {
     const payload = decodeShare(window.location.hash);
     if (payload && payload.files.length) {
@@ -65,8 +66,6 @@ export function EditorPage() {
           useStore.getState().setSetting(k as any, v as any);
         }
       }
-    } else if (!useStore.getState().project) {
-      ctrl.loadSample(ctrl.samples[0]);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
