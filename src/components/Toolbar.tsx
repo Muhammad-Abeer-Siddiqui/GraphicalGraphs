@@ -7,6 +7,7 @@ import {
   SkipBack, SkipForward, RotateCcw, Layers, Filter, Box, Maximize2, Sun, Moon,
   Settings2, Grid3x3,
 } from 'lucide-react';
+import { NodeTypesPopover } from '@/components/graph/NodeTypesPopover';
 
 const VIEWS: { id: GraphView; label: string; icon: React.ReactNode }[] = [
   { id: 'all', label: 'All', icon: <Network size={14} /> },
@@ -109,6 +110,9 @@ export function Toolbar({ onExport, onShare, onSettings }: { onExport: (e: React
 
       {/* Filters */}
       <FilterMenu filters={filters} setFilter={setFilter} setAll={setAllFilters} />
+
+      {/* Node types legend popover */}
+      <NodeTypesPopover />
 
       <Divider />
 

@@ -10,7 +10,6 @@ import {
   type NodeMouseHandler,
   ReactFlowProvider,
   useReactFlow,
-  Panel,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { useStore } from '@/store';
@@ -171,28 +170,7 @@ function Graph2DInner() {
           className="!bg-space-900/80 !border !border-space-600 hidden sm:block rounded-lg overflow-hidden"
           style={{ width: 160, height: 110 }}
         />
-        <Panel position="top-left">
-          <GraphLegend />
-        </Panel>
       </ReactFlow>
-    </div>
-  );
-}
-
-function GraphLegend() {
-  const show = useStore((s) => s.settings.nodeLabels);
-  if (!show) return null;
-  return (
-    <div className="pointer-events-none hidden rounded-lg glass px-3 py-2 text-[10px] text-slate-300 lg:block">
-      <div className="mb-1 font-semibold text-slate-200">Node types</div>
-      <div className="grid grid-cols-2 gap-x-3 gap-y-0.5">
-        {(['function', 'class', 'variable', 'loop', 'condition', 'call', 'return', 'error'] as const).map((k) => (
-          <div key={k} className="flex items-center gap-1.5">
-            <span className="h-2 w-2 rounded-full" style={{ background: NODE_COLORS[k] }} />
-            <span className="capitalize">{k}</span>
-          </div>
-        ))}
-      </div>
     </div>
   );
 }
