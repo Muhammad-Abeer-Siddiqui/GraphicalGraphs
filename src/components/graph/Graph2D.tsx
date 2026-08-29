@@ -16,10 +16,39 @@ import '@xyflow/react/dist/style.css';
 import { useStore } from '@/store';
 import { CodeNode } from './CodeNode';
 import { CodeEdge } from './CodeEdge';
-import { NODE_COLORS } from './nodeVisuals';
+import { NODE_COLORS, EDGE_COLORS } from './nodeVisuals';
 import { applyLayout, type LayoutName } from '@/graph/layouts';
 import { useAutoAnalyze } from '@/workers/analysisClient';
 import { Search } from 'lucide-react';
+
+/**
+ * SVG `<defs>` holding one arrowhead marker per edge color. React Flow's
+ * `BaseEdge` references these via `markerEnd`/`markerStart`, so each edge's
+ * arrowhead is tinted to match the line. Rendered once, outside React Flow's
+ * own SVG; cross-SVG `url(#id)` references resolve fine in the same document.
+ */
+function EdgeArrowDefs() {
+  return (
+    <svg style={{ position: 'absolute', width: 0, height: 0 }} aria-hidden>
+      <defs>
+        {(Object.entries(EDGE_COLORS) as [string, string][]).map(([kind, color]) => (
+          <marker
+            key={kind}
+            id={`cm-arrow-${kind}`}
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="7"
+            markerHeight="7"
+            orient="auto-start-reverse"
+          >
+            <path d="M0,0 L10,5 L0,10 z" fill={color} />
+          </marker>
+        ))}
+      </defs>
+    </svg>
+  );
+}
 
 const nodeTypes = { code: CodeNode };
 const edgeTypes = { code: CodeEdge };
@@ -109,6 +138,7 @@ function Graph2DInner() {
 
   return (
     <div ref={containerRef} className="relative h-full w-full">
+      <EdgeArrowDefs />
       <ReactFlow
         nodes={rfNodes}
         edges={rfEdges}

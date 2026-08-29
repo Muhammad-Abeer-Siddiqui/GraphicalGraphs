@@ -18,6 +18,12 @@ function CodeEdgeInner({
     sourceX, sourceY, sourcePosition, targetX, targetY, targetPosition,
   });
 
+  // Directional arrowhead: forward edges point at the target (markerEnd),
+  // back edges (recursion / loop-back) point back at the source (markerStart).
+  const markerId = `url(#cm-arrow-${d.kind})`;
+  const markerEnd = d.direction === 'back' ? undefined : markerId;
+  const markerStart = d.direction === 'back' ? markerId : undefined;
+
   const onPath = useStore((s) => {
     const t = s.executionTrace;
     const idx = s.executionStepIndex;
@@ -30,6 +36,8 @@ function CodeEdgeInner({
       <BaseEdge
         id={id}
         path={path}
+        markerEnd={markerEnd}
+        markerStart={markerStart}
         style={{
           stroke: color,
           strokeWidth: selected ? 2.4 : onPath ? 2.6 : 1.4,

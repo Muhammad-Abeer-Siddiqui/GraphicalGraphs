@@ -71,15 +71,26 @@ function Edges({ edges, posMap }: { edges: GraphEdgeData[]; posMap: Map<string, 
         const b = posMap.get(e.target);
         if (!a || !b) return null;
         const color = EDGE_COLORS[e.kind] ?? '#9fb3ff';
+        // Tip sits at the target for forward edges, the source for back edges
+        // (recursion / loop-back) so the cone always points along the flow.
+        const tip = e.direction === 'back' ? a : b;
+        const tail = e.direction === 'back' ? b : a;
+        const dir = new THREE.Vector3(tip.x - tail.x, tip.y - tail.y, tip.z - tail.z).normalize();
+        const quat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
         return (
-          <Line
-            key={e.id}
-            points={[[a.x, a.y, a.z], [b.x, b.y, b.z]]}
-            color={color}
-            lineWidth={1}
-            transparent
-            opacity={0.4}
-          />
+          <group key={e.id}>
+            <Line
+              points={[[a.x, a.y, a.z], [b.x, b.y, b.z]]}
+              color={color}
+              lineWidth={1}
+              transparent
+              opacity={0.4}
+            />
+            <mesh position={[tip.x, tip.y, tip.z]} quaternion={quat}>
+              <coneGeometry args={[0.12, 0.4, 8]} />
+              <meshStandardMaterial color={color} emissive={color} emissiveIntensity={0.4} />
+            </mesh>
+          </group>
         );
       })}
     </>
