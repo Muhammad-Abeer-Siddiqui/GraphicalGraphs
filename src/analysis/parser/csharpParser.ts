@@ -56,18 +56,9 @@ class CSharpParser extends CLikeParser {
         if (t.type === 'name') {
           const base = t.value;
           this.pos++;
-          if (first) {
-            // Heuristic: names starting with 'I' followed by a capital are interfaces
-            // (e.g. IShape, IDisposable); treat as implements, not inherits.
-            const isInterface = /^I[A-Z]/.test(base);
-            this.addEdge(classId, classId, isInterface ? 'implements' : 'inherits', base);
-            first = false;
-          } else {
-            // Heuristic: names starting with 'I' followed by a capital are interfaces
-            // (e.g. IShape, IDisposable); everything else is a base class (inherits).
-            const isInterface = /^I[A-Z]/.test(base);
-            this.addEdge(classId, classId, isInterface ? 'implements' : 'inherits', base);
-          }
+          const isInterface = /^I[A-Z]/.test(base);
+          this.addEdge(classId, classId, isInterface ? 'implements' : 'inherits', base);
+          first = false;
           if (this.isOp(',')) { this.pos++; continue; }
           break;
         } else if (this.isOp(',')) {

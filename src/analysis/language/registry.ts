@@ -200,6 +200,6 @@ export function extensionsFor(id: LanguageId): string[] {
 /** All extensions across supported languages (for file input `accept`). */
 export function allExtensions(): string[] {
   return Object.values(LANGUAGE_REGISTRY)
-    .filter((l) => l.id !== 'unknown' && l.id !== 'json' || l.id === 'json')
+    .filter((l) => l.id !== 'unknown')
     .flatMap((l) => l.fileExtensions);
 }

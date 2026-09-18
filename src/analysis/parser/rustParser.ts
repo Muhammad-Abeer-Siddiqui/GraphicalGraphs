@@ -13,6 +13,7 @@
 import { makeCLikeParser, CLikeParser, type CLikeConfig } from './cLikeBase';
 import type { LanguageId } from '@/types/ir';
 import type { Tok, Cursor } from './tokens';
+import { matchingBraceOffset } from './tokens';
 
 const cfg: CLikeConfig = {
   language: 'rust' as LanguageId,
@@ -50,7 +51,7 @@ class RustParser extends CLikeParser {
 
   protected parseStatement(parentId: string, scopeKind: 'file' | 'class' | 'function' | 'block' | 'namespace'): boolean {
     // Detect `let y = &x` borrow / `let y = x` plain.
-    if (this.matchesKeyword('let') || this.matchesKeyword('let')) {
+    if (this.matchesKeyword('let')) {
       const start = this.cursor() as Cursor;
       const letTok = this.peek();
       const isLet = letTok.value === 'let';
@@ -124,7 +125,7 @@ class RustParser extends CLikeParser {
       this.addSymbol({ id, kind: 'class', name: `impl ${typeName}`, range: this.range(start, this.cursor()), parentId, params: [], metadata: { variant: 'impl', typeName } });
       this.addEdge(parentId, id, 'contains');
       if (this.isOp('{')) {
-        const closeIdx = matchingBraceOffsetRust(this.toks, this.pos);
+        const closeIdx = matchingBraceOffset(this.toks, this.pos);
         this.pos++;
         this.scopeStack.push(id);
         this.parseScope(id, 'class');
@@ -142,18 +143,6 @@ class RustParser extends CLikeParser {
     }
     return false;
   }
-}
-
-function matchingBraceOffsetRust(toks: Tok[], from: number): number {
-  let depth = 0;
-  for (let k = from; k < toks.length; k++) {
-    if (toks[k].value === '{') depth++;
-    else if (toks[k].value === '}') {
-      depth--;
-      if (depth === 0) return k;
-    }
-  }
-  return toks.length - 1;
 }
 
 export const rustParser: import('./types').SourceParser = {
