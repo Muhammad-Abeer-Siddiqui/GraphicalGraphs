@@ -736,14 +736,16 @@ int main() {
 const cppSample = `#include <iostream>
 #include <vector>
 
+using namespace std;
+
 class Animal {
 public:
-  virtual void speak() { std::cout << "..."; }
+  virtual void speak() { cout << "..."; }
 };
 
 class Dog : public Animal {
 public:
-  void speak() override { std::cout << "Woof"; }
+  void speak() override { cout << "Woof"; }
 };
 
 void pet(Dog& d) {
@@ -760,8 +762,10 @@ const cppTemplates = `#include <iostream>
 #include <vector>
 #include <algorithm>
 
+using namespace std;
+
 template <typename T>
-T find_max(const std::vector<T>& vec) {
+T find_max(const vector<T>& vec) {
   T mx = vec[0];
   for (const auto& v : vec) {
     if (v > mx) mx = v;
@@ -770,22 +774,22 @@ T find_max(const std::vector<T>& vec) {
 }
 
 template <typename T>
-void print_vec(const std::vector<T>& vec) {
+void print_vec(const vector<T>& vec) {
   for (const auto& v : vec) {
-    std::cout << v << " ";
+    cout << v << " ";
   }
-  std::cout << "\\n";
+  cout << "\\n";
 }
 
 int main() {
-  std::vector<int> nums = {3, 1, 4, 1, 5, 9};
-  std::vector<std::string> words = {"banana", "apple", "cherry"};
+  vector<int> nums = {3, 1, 4, 1, 5, 9};
+  vector<string> words = {"banana", "apple", "cherry"};
 
   print_vec(nums);
-  std::cout << "max: " << find_max(nums) << "\\n";
+  cout << "max: " << find_max(nums) << "\\n";
 
   print_vec(words);
-  std::cout << "max: " << find_max(words) << "\\n";
+  cout << "max: " << find_max(words) << "\\n";
   return 0;
 }`;
 
@@ -795,33 +799,35 @@ const cppStl = `#include <iostream>
 #include <vector>
 #include <algorithm>
 
-std::map<std::string, int> count_words(const std::vector<std::string>& words) {
-  std::map<std::string, int> freq;
+using namespace std;
+
+map<string, int> count_words(const vector<string>& words) {
+  map<string, int> freq;
   for (const auto& w : words) {
     freq[w]++;
   }
   return freq;
 }
 
-std::set<int> intersection(const std::set<int>& a, const std::set<int>& b) {
-  std::set<int> result;
-  std::set_intersection(a.begin(), a.end(), b.begin(), b.end(),
-    std::inserter(result, result.begin()));
+set<int> intersection(const set<int>& a, const set<int>& b) {
+  set<int> result;
+  set_intersection(a.begin(), a.end(), b.begin(), b.end(),
+    inserter(result, result.begin()));
   return result;
 }
 
 int main() {
-  std::vector<std::string> words = {"hello", "world", "hello", "cpp"};
+  vector<string> words = {"hello", "world", "hello", "cpp"};
   auto freq = count_words(words);
   for (const auto& [word, count] : freq) {
-    std::cout << word << ": " << count << "\\n";
+    cout << word << ": " << count << "\\n";
   }
 
-  std::set<int> s1 = {1, 2, 3, 4};
-  std::set<int> s2 = {3, 4, 5, 6};
+  set<int> s1 = {1, 2, 3, 4};
+  set<int> s2 = {3, 4, 5, 6};
   auto common = intersection(s1, s2);
-  for (int x : common) std::cout << x << " ";
-  std::cout << "\\n";
+  for (int x : common) cout << x << " ";
+  cout << "\\n";
   return 0;
 }`;
 
@@ -829,34 +835,36 @@ const cppSmartptr = `#include <iostream>
 #include <memory>
 #include <vector>
 
+using namespace std;
+
 class Resource {
-  std::string name_;
+  string name_;
 public:
-  Resource(const std::string& name) : name_(name) {
-    std::cout << "Acquired " << name_ << "\\n";
+  Resource(const string& name) : name_(name) {
+    cout << "Acquired " << name_ << "\\n";
   }
   ~Resource() {
-    std::cout << "Released " << name_ << "\\n";
+    cout << "Released " << name_ << "\\n";
   }
-  void use() { std::cout << "Using " << name_ << "\\n"; }
+  void use() { cout << "Using " << name_ << "\\n"; }
 };
 
-void process(std::shared_ptr<Resource> res) {
+void process(shared_ptr<Resource> res) {
   res->use();
-  std::cout << "ref count: " << res.use_count() << "\\n";
+  cout << "ref count: " << res.use_count() << "\\n";
 }
 
 int main() {
-  auto res = std::make_shared<Resource>("database");
+  auto res = make_shared<Resource>("database");
   process(res);
 
-  std::vector<std::shared_ptr<Resource>> pool;
+  vector<shared_ptr<Resource>> pool;
   pool.push_back(res);
   pool.push_back(res);
-  std::cout << "pool size ref count: " << res.use_count() << "\\n";
+  cout << "pool size ref count: " << res.use_count() << "\\n";
 
   pool.clear();
-  std::cout << "after clear ref count: " << res.use_count() << "\\n";
+  cout << "after clear ref count: " << res.use_count() << "\\n";
   return 0;
 }`;
 
@@ -865,24 +873,26 @@ const cppLambda = `#include <iostream>
 #include <algorithm>
 #include <numeric>
 
+using namespace std;
+
 int main() {
-  std::vector<int> nums = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  vector<int> nums = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
 
   auto is_even = [](int n) { return n % 2 == 0; };
-  int count = std::count_if(nums.begin(), nums.end(), is_even);
-  std::cout << "even count: " << count << "\\n";
+  int count = count_if(nums.begin(), nums.end(), is_even);
+  cout << "even count: " << count << "\\n";
 
-  std::vector<int> squared;
+  vector<int> squared;
   squared.reserve(nums.size());
-  std::transform(nums.begin(), nums.end(), std::back_inserter(squared),
+  transform(nums.begin(), nums.end(), back_inserter(squared),
     [](int n) { return n * n; });
 
-  int sum = std::accumulate(squared.begin(), squared.end(), 0);
-  std::cout << "sum of squares: " << sum << "\\n";
+  int sum = accumulate(squared.begin(), squared.end(), 0);
+  cout << "sum of squares: " << sum << "\\n";
 
-  std::sort(nums.begin(), nums.end(), [](int a, int b) { return a > b; });
-  for (int n : nums) std::cout << n << " ";
-  std::cout << "\\n";
+  sort(nums.begin(), nums.end(), [](int a, int b) { return a > b; });
+  for (int n : nums) cout << n << " ";
+  cout << "\\n";
   return 0;
 }`;
 
@@ -892,14 +902,16 @@ const cppRaii = `#include <iostream>
 #include <string>
 #include <vector>
 
+using namespace std;
+
 class Logger {
-  std::ofstream file_;
+  ofstream file_;
   int indent_;
 public:
-  Logger(const std::string& path) : file_(path), indent_(0) {}
+  Logger(const string& path) : file_(path), indent_(0) {}
   ~Logger() { file_.close(); }
 
-  void scope_open(const std::string& name) {
+  void scope_open(const string& name) {
     for (int i = 0; i < indent_; i++) file_ << "  ";
     file_ << name << " {\\n";
     indent_++;
@@ -911,7 +923,7 @@ public:
     file_ << "}\\n";
   }
 
-  void log(const std::string& msg) {
+  void log(const string& msg) {
     for (int i = 0; i < indent_; i++) file_ << "  ";
     file_ << msg << "\\n";
   }
@@ -929,7 +941,7 @@ int main() {
     log.log("done");
     log.scope_close();
   }
-  std::cout << "log written\\n";
+  cout << "log written\\n";
   return 0;
 }`;
 
