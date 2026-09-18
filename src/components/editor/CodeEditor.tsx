@@ -18,6 +18,7 @@ import { StateField, StateEffect, RangeSetBuilder } from '@codemirror/state';
 import { useStore } from '@/store';
 import { defaultLightThemeOption } from '@uiw/react-codemirror';
 import { SUPPORTED_LANGUAGES } from '@/analysis/language/detect';
+import { LANGUAGE_REGISTRY } from '@/analysis/language/registry';
 
 /** Effect carrying the currently highlighted symbol range (start/end char offsets). */
 const setHighlight = StateEffect.define<{ start: number; end: number } | null>();
@@ -335,12 +336,12 @@ export function CodeEditor({ onChange }: { onChange?: (code: string) => void }) 
           <select
             value={language}
             onChange={(e) => onLanguageChange(e.target.value)}
-            className="rounded border border-space-600 bg-space-800 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-slate-300 outline-none hover:border-space-500 focus:border-plasma-blue"
+            className="rounded border border-space-600 bg-space-800 px-1.5 py-0.5 text-[10px] tracking-wide text-slate-300 outline-none hover:border-space-500 focus:border-plasma-blue"
             title="Select language"
           >
             {SUPPORTED_LANGUAGES.map((lang) => (
               <option key={lang} value={lang}>
-                {lang}
+                {LANGUAGE_REGISTRY[lang]?.displayName ?? lang}
               </option>
             ))}
           </select>

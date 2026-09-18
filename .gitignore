@@ -39,3 +39,5 @@ coverage
 # env (none required — CodeMind 3D runs fully client-side)
 .env
 .env.*
+
+.vercel
