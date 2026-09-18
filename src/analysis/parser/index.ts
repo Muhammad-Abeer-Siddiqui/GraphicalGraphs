@@ -3,12 +3,24 @@ import type { LanguageId } from '@/types/ir';
 import { jsParser } from './jsParser';
 import { pyParser } from './pyParser';
 import { jsonParser } from './jsonParser';
+import { cParser } from './cParser';
+import { cppParser } from './cppParser';
+import { javaParser } from './javaParser';
+import { goParser } from './goParser';
+import { rustParser } from './rustParser';
+import { csharpParser } from './csharpParser';
 
 const registry: Record<string, SourceParser> = {
   javascript: jsParser,
   typescript: jsParser,
   python: pyParser,
   json: jsonParser,
+  c: cParser,
+  cpp: cppParser,
+  java: javaParser,
+  go: goParser,
+  rust: rustParser,
+  csharp: csharpParser,
 };
 
 export function getParser(lang: LanguageId): SourceParser | null {

@@ -70,7 +70,16 @@ export const EDGE_COLORS: Record<EdgeKind, string> = {
   returns: '#9affd0',
   inherits: '#a06bff',
   'instance-of': '#a06bff',
+  implements: '#c08bff',
   recursion: '#ff5fd0',
+  'pointer-to': '#ff9d5d',
+  'borrow-of': '#46f0a0',
+  move: '#9affd0',
+  spawns: '#ffc24b',
+  channels: '#5fe0c0',
+  await: '#38e8ff',
+  'module-of': '#7fd1ff',
+  'defines-type': '#a06bff',
   unknown: '#8a93b0',
 };
 
@@ -79,6 +88,9 @@ export function edgeDashed(kind: EdgeKind, confidence: string): boolean {
   if (kind === 'unknown') return true;
   if (confidence === 'unknown') return true;
   if (kind === 'loop-back' || kind === 'recursion') return true;
+  // pointer/borrow/move are static-ish but the relation is advisory — dash low-confidence ones
+  if ((kind === 'pointer-to' || kind === 'borrow-of' || kind === 'move') && confidence !== 'high') return true;
+  if (kind === 'channels') return true;
   return false;
 }
 
@@ -96,6 +108,15 @@ export const EDGE_LABELS: Record<EdgeKind, string> = {
   returns: 'returns',
   inherits: 'inherits',
   'instance-of': 'instance',
+  implements: 'implements',
   recursion: 'recursion',
+  'pointer-to': 'points to',
+  'borrow-of': 'borrows',
+  move: 'moves',
+  spawns: 'spawns',
+  channels: 'channel',
+  await: 'await',
+  'module-of': 'module',
+  'defines-type': 'defines',
   unknown: '?',
 };

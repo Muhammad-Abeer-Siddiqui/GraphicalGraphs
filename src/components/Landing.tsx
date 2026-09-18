@@ -2,11 +2,14 @@ import { useRef, useState } from 'react';
 import { Play, Github, Boxes, Sparkles, Workflow, GitBranch, Layers, Upload, FileCode2 } from 'lucide-react';
 import type { SampleProject } from '@/samples';
 import { SAMPLES } from '@/samples';
+import { LANGUAGE_REGISTRY } from '@/analysis/language/registry';
+
+const TAB_ORDER = ['javascript', 'typescript', 'python', 'c', 'cpp', 'java', 'go', 'rust', 'csharp', 'json'] as const;
 
 export function Landing({ onPick, onClose, onFiles }: { onPick: (s: SampleProject) => void; onClose: () => void; onFiles: (files: { name: string; source: string }[]) => void }) {
-  const [tab, setTab] = useState<'javascript' | 'python'>('javascript');
+  const [tab, setTab] = useState<string>('javascript');
   const inputRef = useRef<HTMLInputElement>(null);
-  const samples = SAMPLES.filter((s) => (tab === 'python' ? s.language === 'python' : s.language !== 'python'));
+  const samples = SAMPLES.filter((s) => s.language === tab);
 
   const handleFiles = (list: FileList | null) => {
     if (!list) return;
@@ -59,8 +62,9 @@ export function Landing({ onPick, onClose, onFiles }: { onPick: (s: SampleProjec
           </span>
         </h1>
         <p className="mt-4 max-w-xl text-[15px] leading-relaxed text-slate-400">
-          Paste any JavaScript or Python file and watch it turn into an interactive map of functions,
-          calls, loops, data flow, and execution — analyzed in your browser, instantly.
+          Paste any source file and watch it turn into an interactive map of functions, calls, loops,
+          data flow, and execution — analyzed in your browser, instantly. Supports JavaScript, TypeScript,
+          Python, C, C++, Java, Go, Rust, C#, and JSON.
         </p>
 
         <div className="mt-7 flex flex-wrap items-center justify-center gap-2">
@@ -79,19 +83,16 @@ export function Landing({ onPick, onClose, onFiles }: { onPick: (s: SampleProjec
         <div className="mt-9 w-full">
           <div className="mb-3 flex items-center justify-center gap-2 text-[12px] text-slate-500">
             <span>Try an example</span>
-            <div className="flex gap-1">
-              <button
-                onClick={() => setTab('javascript')}
-                className={`rounded px-2 py-0.5 ${tab === 'javascript' ? 'bg-plasma-blue/20 text-plasma-blue' : 'text-slate-500 hover:text-slate-300'}`}
-              >
-                JavaScript / TS
-              </button>
-              <button
-                onClick={() => setTab('python')}
-                className={`rounded px-2 py-0.5 ${tab === 'python' ? 'bg-plasma-blue/20 text-plasma-blue' : 'text-slate-500 hover:text-slate-300'}`}
-              >
-                Python
-              </button>
+            <div className="flex max-w-2xl flex-wrap justify-center gap-1">
+              {TAB_ORDER.map((lang) => (
+                <button
+                  key={lang}
+                  onClick={() => setTab(lang)}
+                  className={`rounded px-2 py-0.5 ${tab === lang ? 'bg-plasma-blue/20 text-plasma-blue' : 'text-slate-500 hover:text-slate-300'}`}
+                >
+                  {LANGUAGE_REGISTRY[lang].displayName}
+                </button>
+              ))}
             </div>
           </div>
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
@@ -125,7 +126,7 @@ export function Landing({ onPick, onClose, onFiles }: { onPick: (s: SampleProjec
             ref={inputRef}
             type="file"
             multiple
-            accept=".js,.jsx,.ts,.tsx,.mjs,.cjs,.py,.json"
+            accept=".js,.jsx,.ts,.tsx,.mjs,.cjs,.py,.json,.c,.h,.cpp,.cc,.cxx,.hpp,.hxx,.java,.go,.rs,.cs"
             className="hidden"
             onChange={(e) => {
               handleFiles(e.target.files);
@@ -135,7 +136,7 @@ export function Landing({ onPick, onClose, onFiles }: { onPick: (s: SampleProjec
         </div>
 
         <p className="mt-3 flex items-center justify-center gap-1.5 text-[11px] text-slate-600">
-          <FileCode2 size={12} /> JS, TS, Python & JSON supported — parsed entirely in your browser.
+          <FileCode2 size={12} /> 10 languages supported (JS, TS, Python, C, C++, Java, Go, Rust, C#, JSON) — parsed entirely in your browser.
         </p>
       </main>
 

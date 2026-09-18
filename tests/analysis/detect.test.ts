@@ -21,7 +21,8 @@ describe('language detection', () => {
 
   it('returns unknown for unsupported extensions', () => {
     expect(detectLanguageFromPath('a.rb')).toBe('unknown');
-    expect(detectLanguageFromPath('a.go')).toBe('unknown');
+    expect(detectLanguageFromPath('a.rs')).toBe('rust');
+    expect(detectLanguageFromPath('a.cs')).toBe('csharp');
     expect(detectLanguageFromPath('noext')).toBe('unknown');
   });
 

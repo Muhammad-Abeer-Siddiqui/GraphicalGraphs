@@ -11,6 +11,12 @@ export type LanguageId =
   | 'javascript'
   | 'typescript'
   | 'python'
+  | 'c'
+  | 'cpp'
+  | 'java'
+  | 'go'
+  | 'rust'
+  | 'csharp'
   | 'json'
   | 'unknown';
 
@@ -19,6 +25,12 @@ export type SymbolKind =
   | 'function'
   | 'method'
   | 'class'
+  | 'interface'
+  | 'struct'
+  | 'enum'
+  | 'module'
+  | 'type'
+  | 'object'
   | 'variable'
   | 'import'
   | 'export'
@@ -29,6 +41,11 @@ export type SymbolKind =
   | 'try'
   | 'expression'
   | 'parameter'
+  | 'pointer'
+  | 'reference'
+  | 'borrow'
+  | 'concurrency'
+  | 'external_api'
   | 'unknown';
 
 /** Loop sub-kinds, used for the loop-explainer. */
@@ -139,7 +156,16 @@ export type EdgeKind =
   | 'returns' // function returns value from / to
   | 'inherits' // class A inherits class B
   | 'instance-of' // object instance of class
+  | 'implements' // class A implements interface I
   | 'recursion' // self call
+  | 'pointer-to' // C/C++: p points to x (&x / assignment)
+  | 'borrow-of' // Rust: y borrows x (&x)
+  | 'move' // Rust: move semantics (low confidence)
+  | 'spawns' // Go goroutine / thread / Task.Run spawn (concurrency)
+  | 'channels' // Go channel send/recv (low confidence)
+  | 'await' // async/await edge
+  | 'module-of' // module hierarchy
+  | 'defines-type' // type/interface/struct/enum definition edge
   | 'unknown'; // could not statically determine
 
 export interface CodeEdge {

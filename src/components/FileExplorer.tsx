@@ -43,7 +43,7 @@ export function FileExplorer({ onSwitch, onAdd, onRemove }: { onSwitch: (name: s
           ref={inputRef}
           type="file"
           multiple
-          accept=".js,.jsx,.ts,.tsx,.mjs,.cjs,.py,.json"
+          accept=".js,.jsx,.ts,.tsx,.mjs,.cjs,.py,.json,.c,.h,.cpp,.cc,.cxx,.hpp,.hxx,.java,.go,.rs,.cs"
           className="hidden"
           onChange={(e) => {
             handleFiles(e.target.files);

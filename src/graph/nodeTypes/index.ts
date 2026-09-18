@@ -14,8 +14,18 @@ export function categoryOf(sym: CodeSymbol): NodeFilterKind {
     case 'method':
       return 'function';
     case 'class':
+    case 'interface':
+    case 'struct':
+    case 'enum':
+    case 'type':
+    case 'object':
+    case 'module':
       return 'class';
     case 'variable':
+    case 'parameter':
+    case 'pointer':
+    case 'reference':
+    case 'borrow':
       return 'variable';
     case 'loop':
       return 'loop';
@@ -26,9 +36,11 @@ export function categoryOf(sym: CodeSymbol): NodeFilterKind {
     case 'return':
       return 'return';
     case 'throw':
-      return 'error';
     case 'try':
       return 'error';
+    case 'concurrency':
+    case 'external_api':
+      return 'external';
     default:
       return 'function';
   }

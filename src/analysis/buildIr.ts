@@ -56,6 +56,7 @@ export function buildProject(files: FileInput[], name = 'Project'): CodeProject 
   detectRecursion(project);
   computeComplexityAll(project);
   computeStats(project);
+  buildExplanations(project);
 
   return project;
 }
@@ -164,6 +165,29 @@ const BUILTIN_CALLS = new Set([
   'reduce', 'forEach', 'push', 'pop', 'slice', 'splice', 'join', 'split', 'print',
   'len', 'range', 'enumerate', 'sorted', 'list', 'dict', 'set', 'str', 'int', 'float',
   'abs', 'sum', 'min', 'max', 'input', 'open', 'append', 'add', 'get', 'pop',
+  // C / C++ stdlib
+  'printf', 'fprintf', 'sprintf', 'scanf', 'fscanf', 'sscanf', 'malloc', 'calloc',
+  'realloc', 'free', 'strlen', 'strcpy', 'strncpy', 'strcat', 'strcmp', 'strstr',
+  'memcpy', 'memset', 'memmove', 'atoi', 'atof', 'strtol', 'exit', 'abort', 'assert',
+  'puts', 'getchar', 'putchar', 'fopen', 'fclose', 'fread', 'fwrite', 'rand', 'srand',
+  'std::cout', 'std::cin', 'std::endl', 'std::vector', 'std::string', 'std::map',
+  'std::sort', 'std::find',
+  // Java stdlib
+  'System.out.println', 'System.out.print', 'System.out.printf', 'System.err.println',
+  'Math.sqrt', 'Math.abs', 'Math.pow', 'Math.max', 'Math.min', 'Integer.parseInt',
+  'Double.parseDouble', 'String.valueOf', 'StringBuilder', 'ArrayList', 'HashMap',
+  'Collections.sort', 'Arrays.sort', 'Arrays.toString', 'Objects.requireNonNull',
+  // Go stdlib
+  'fmt.Println', 'fmt.Print', 'fmt.Printf', 'fmt.Sprintf', 'fmt.Sprintf', 'make',
+  'append', 'len', 'cap', 'new', 'panic', 'recover', 'defer', 'copy', 'delete',
+  // Rust stdlib
+  'println!', 'print!', 'eprintln!', 'format!', 'vec!', 'panic!', 'assert!', 'dbg!',
+  'String::new', 'Vec::new', 'Vec::with_capacity', 'Option::unwrap', 'Result::unwrap',
+  'String::from', 'to_string', 'clone', 'Box::new', 'Rc::new', 'Arc::new',
+  // C# stdlib
+  'Console.WriteLine', 'Console.Write', 'Console.ReadLine', 'Console.Read', 'Math.Sqrt',
+  'Math.Abs', 'Math.Pow', 'int.Parse', 'Convert.ToInt32', 'string.Format', 'Task.Run',
+  'Task.Delay', 'List.Add', 'Dictionary.Add', 'Enumerable.ToList', 'StringBuilder',
 ]);
 
 function resolveCalls(project: CodeProject): void {
@@ -486,15 +510,54 @@ function explainSymbol(sym: CodeSymbol, project: CodeProject): string {
       return `A conditional branch that tests ${c?.test ?? 'a condition'}.`;
     }
     case 'class':
-      return `A class "${sym.name}" with ${sym.childrenIds.length} member(s).`;
+    case 'interface':
+    case 'struct':
+    case 'enum':
+    case 'type':
+    case 'object':
+    case 'module': {
+      const noun =
+        sym.kind === 'interface' ? 'interface'
+          : sym.kind === 'struct' ? 'struct'
+          : sym.kind === 'enum' ? 'enum'
+          : sym.kind === 'type' ? 'type'
+          : sym.kind === 'module' ? 'module'
+          : sym.kind === 'object' ? 'object'
+          : 'class';
+      const bases = project.edges
+        .filter((e) => (e.kind === 'inherits' || e.kind === 'implements') && e.source === sym.id)
+        .map((e) => {
+          const t = project.symbols.get(e.target);
+          return t?.name ?? e.label;
+        })
+        .filter(Boolean);
+      let s = `A ${noun} "${sym.name}" with ${sym.childrenIds.length} member(s).`;
+      if (bases.length) s += ` It extends/implements ${bases.join(', ')}.`;
+      return s;
+    }
     case 'import':
       return `Imports from "${sym.importTarget ?? sym.name}"${sym.isExternal ? ' (external dependency).' : ' (local file).'}`;
     case 'return':
       return `Returns ${sym.metadata?.expression ? `the value "${sym.metadata.expression}"` : 'from the enclosing function'}.`;
     case 'throw':
       return `Throws ${sym.metadata?.expression ? `"${sym.metadata.expression}"` : 'an error'}.`;
+    case 'try':
+      return `A try/catch block that guards against errors.`;
     case 'variable':
-      return `Variable "${sym.name}"${sym.metadata?.op ? ` (assigned with ${sym.metadata.op})` : ''}.`;
+    case 'parameter':
+      return `${sym.kind === 'parameter' ? 'Parameter' : 'Variable'} "${sym.name}"${sym.metadata?.op ? ` (assigned with ${sym.metadata.op})` : ''}.`;
+    case 'pointer':
+      return `Pointer "${sym.name}" — references another variable's address.`;
+    case 'reference':
+      return `Reference "${sym.name}" — an alias to another variable.`;
+    case 'borrow':
+      return `Borrow "${sym.name}" — holds a reference to another value (e.g. ${sym.metadata?.borrowTarget ? `borrows ${String(sym.metadata.borrowTarget)}` : 'by reference'}).`;
+    case 'concurrency': {
+      const spawns = project.edges.filter((e) => e.kind === 'spawns' && e.source === sym.id);
+      return `Concurrency primitive "${sym.name}"${spawns.length ? ` — spawns ${spawns.length} task(s)` : ''}.`;
+    }
+    case 'external_api':
+      return `External API / runtime call "${sym.name}".`;
     default:
       return `${sym.kind}: ${sym.name}`;
   }

@@ -285,6 +285,163 @@ const quickSort = `function quickSort(arr) {
   return quickSort(less).concat([pivot], quickSort(greater));
 }`;
 
+// --- C sample: pointers + pointer arithmetic + call graph ---
+const cSample = `#include <stdio.h>
+#include <stdlib.h>
+
+int square(int x) {
+  return x * x;
+}
+
+int sum_array(int *arr, int n) {
+  int total = 0;
+  for (int i = 0; i < n; i++) {
+    total += arr[i];
+  }
+  return total;
+}
+
+int main() {
+  int vals[3] = {2, 3, 4};
+  int *p = vals;
+  int s = sum_array(p, 3);
+  printf("%d\\n", square(s));
+  return 0;
+}`;
+
+// --- C++ sample: classes, inheritance, methods ---
+const cppSample = `#include <iostream>
+#include <vector>
+
+class Animal {
+public:
+  virtual void speak() { std::cout << "..."; }
+};
+
+class Dog : public Animal {
+public:
+  void speak() override { std::cout << "Woof"; }
+};
+
+void pet(Dog& d) {
+  d.speak();
+}
+
+int main() {
+  Dog d;
+  pet(d);
+  return 0;
+}`;
+
+// --- Java sample: class, interface, implements, inheritance ---
+const javaSample = `import java.util.List;
+
+interface Shape {
+  double area();
+}
+
+class Circle implements Shape {
+  private double r;
+  public Circle(double r) { this.r = r; }
+  public double area() { return Math.PI * r * r; }
+}
+
+public class Main {
+  public static double totalArea(List<Shape> shapes) {
+    double sum = 0;
+    for (Shape s : shapes) {
+      sum += s.area();
+    }
+    return sum;
+  }
+
+  public static void main(String[] args) {
+    System.out.println(totalArea(List.of(new Circle(2))));
+  }
+}`;
+
+// --- Go sample: goroutine spawn, struct, methods ---
+const goSample = `package main
+
+import (
+  "fmt"
+  "time"
+)
+
+type Counter struct {
+  n int
+}
+
+func (c *Counter) inc() {
+  c.n++
+}
+
+func worker(id int, done chan bool) {
+  fmt.Printf("worker %d\\n", id)
+  done <- true
+}
+
+func main() {
+  c := &Counter{}
+  c.inc()
+  done := make(chan bool)
+  go worker(1, done)
+  <-done
+  time.Sleep(10 * time.Millisecond)
+}`;
+
+// --- Rust sample: borrow, struct, impl, match ---
+const rustSample = `struct Point {
+    x: i32,
+    y: i32,
+}
+
+impl Point {
+    fn norm(&self) -> i32 {
+        self.x + self.y
+    }
+}
+
+fn describe(p: &Point) -> String {
+    let b = &p.x;
+    match *b {
+        n if n > 0 => format!("pos {}", n),
+        _ => "non-pos".to_string(),
+    }
+}
+
+fn main() {
+    let p = Point { x: 3, y: 4 };
+    let s = describe(&p);
+    println!("{} {}", p.norm(), s);
+}`;
+
+// --- C# sample: class, interface, async/await, Task ---
+const csharpSample = `using System;
+using System.Threading.Tasks;
+
+interface IShape {
+  double Area();
+}
+
+class Square : IShape {
+  private double side;
+  public Square(double side) { this.side = side; }
+  public double Area() => side * side;
+}
+
+class Program {
+  static async Task<double> ComputeAsync(IShape s) {
+    await Task.Delay(10);
+    return s.Area();
+  }
+
+  static async Task Main() {
+    var sq = new Square(3);
+    Console.WriteLine(await ComputeAsync(sq));
+  }
+}`;
+
 export const SAMPLES: SampleProject[] = [
   { id: 'loop', title: 'Simple loop', description: 'A sum loop with a condition inside it.', language: 'javascript', fileName: 'process.js', code: loopProcess },
   { id: 'recursion', title: 'Recursion', description: 'Classic factorial recursion.', language: 'javascript', fileName: 'factorial.js', code: recursion },
@@ -299,6 +456,12 @@ export const SAMPLES: SampleProject[] = [
   { id: 'python-graph', title: 'Graph traversal (Py)', description: 'DFS over a graph in Python.', language: 'python', fileName: 'graph.py', code: graphTraversal },
   { id: 'api', title: 'API request flow', description: 'Server → handler → db → view.', language: 'javascript', fileName: 'server.js', code: apiFlow },
   { id: 'deps', title: 'Complex dependency', description: 'Multi-module call + import graph.', language: 'javascript', fileName: 'main.js', code: complexDeps },
+  { id: 'c-pointers', title: 'C: pointers', description: 'Arrays, pointers, and a call graph.', language: 'c', fileName: 'pointers.c', code: cSample },
+  { id: 'cpp-class', title: 'C++: classes', description: 'Inheritance + virtual dispatch.', language: 'cpp', fileName: 'shapes.cpp', code: cppSample },
+  { id: 'java-shapes', title: 'Java: interfaces', description: 'interface / implements / inheritance.', language: 'java', fileName: 'Main.java', code: javaSample },
+  { id: 'go-goroutine', title: 'Go: goroutines', description: 'goroutine spawn + channels.', language: 'go', fileName: 'main.go', code: goSample },
+  { id: 'rust-borrow', title: 'Rust: borrows', description: 'borrow, struct, impl, match.', language: 'rust', fileName: 'main.rs', code: rustSample },
+  { id: 'csharp-async', title: 'C#: async/await', description: 'interface / implements / Task.Run.', language: 'csharp', fileName: 'Program.cs', code: csharpSample },
 ];
 
 export function getSample(id: string): SampleProject | undefined {

@@ -5,18 +5,32 @@ import type { NodeFilterKind } from '@/types/graph';
 
 function categoryForKind(kind: string): NodeFilterKind {
   switch (kind) {
-    case 'method': return 'function';
-    case 'class': return 'class';
-    case 'variable': return 'variable';
+    case 'method':
+    case 'function': return 'function';
+    case 'class':
+    case 'interface':
+    case 'struct':
+    case 'enum':
+    case 'type':
+    case 'object':
+    case 'module': return 'class';
+    case 'variable':
+    case 'parameter':
+    case 'pointer':
+    case 'reference':
+    case 'borrow': return 'variable';
     case 'loop': return 'loop';
     case 'condition': return 'condition';
     case 'import': return 'import';
     case 'return': return 'return';
-    case 'throw': case 'try': return 'error';
+    case 'throw':
+    case 'try': return 'error';
+    case 'concurrency':
+    case 'external_api': return 'external';
     default: return 'function';
   }
 }
-import type { CodeSymbol } from '@/types/ir';
+import type { CodeSymbol, CodeProject, EdgeKind } from '@/types/ir';
 import {
   ArrowRight, ArrowLeft, GitFork, GitBranch, Repeat, CornerUpLeft, AlertTriangle,
   Crosshair, Eye, EyeOff, X, Sparkles, FileCode2,
@@ -157,6 +171,41 @@ export function Inspector() {
           </Section>
         )}
 
+        {/* Pointer / reference detail (C / C++) */}
+        {(sym.kind === 'pointer' || sym.kind === 'reference') && (
+          <Section title={sym.kind === 'pointer' ? 'Pointer' : 'Reference'} icon={<Crosshair size={13} />}>
+            <p className="text-[12.5px] leading-relaxed text-slate-300">
+              {sym.kind === 'pointer'
+                ? 'This symbol holds the address of another variable. The link is a static, declarative relation — dereferenced values at runtime are not resolved by this analyzer.'
+                : 'This symbol is an alias to another variable (C++ reference). The link is a static relation.'}
+            </p>
+          </Section>
+        )}
+
+        {/* Borrow detail (Rust) — honest, not "valid" */}
+        {sym.kind === 'borrow' && (
+          <Section title="Borrow" icon={<Crosshair size={13} />}>
+            <p className="text-[12.5px] leading-relaxed text-slate-300">
+              A borrow expression was detected statically (a reference to another value). Borrow-checker validity
+              {sym.metadata?.note ? ` (${String(sym.metadata.note)})` : ''} is not asserted by this analyzer — only the
+              syntactic borrow relation is shown.
+            </p>
+          </Section>
+        )}
+
+        {/* Concurrency detail (Go goroutine / Java thread / C# Task) */}
+        {sym.kind === 'concurrency' && project && (
+          <Section title="Concurrency" icon={<Repeat size={13} />}>
+            <p className="text-[12.5px] leading-relaxed text-slate-300">
+              A concurrency primitive. Spawned tasks ({project.edges.filter((e) => e.kind === 'spawns' && e.source === sym.id).length}) run
+              independently; actual scheduling and shared-memory safety are runtime concerns not modeled here.
+            </p>
+          </Section>
+        )}
+
+        {/* Structural / semantic relations (inherits, implements, pointer-to, borrow-of, spawns, await, defines-type) */}
+        {project && <RelatedEdges sym={sym} project={project} onSelect={(id) => setSelectedNodeId(id)} />}
+
         {/* Complexity */}
         {sym.complexity && (
           <Section title="Complexity" icon={<AlertTriangle size={13} />}>
@@ -263,6 +312,40 @@ function MetaRow({ icon, label, value }: { icon: React.ReactNode; label: string;
       <span className="w-14 text-slate-500">{label}</span>
       <span className="truncate font-mono text-slate-300" title={value}>{value}</span>
     </div>
+  );
+}
+
+function RelatedEdges({ sym, project, onSelect }: { sym: CodeSymbol; project: CodeProject; onSelect: (id: string) => void }) {
+  const rels: { label: string; color: string; syms: CodeSymbol[] }[] = [];
+  const kinds: { kind: EdgeKind; label: string; color: string }[] = [
+    { kind: 'inherits', label: 'Inherits', color: NODE_COLORS.class },
+    { kind: 'implements', label: 'Implements', color: NODE_COLORS.class },
+    { kind: 'defines-type', label: 'Defines type', color: NODE_COLORS.class },
+    { kind: 'pointer-to', label: 'Points to', color: NODE_COLORS.variable },
+    { kind: 'borrow-of', label: 'Borrows', color: NODE_COLORS.variable },
+    { kind: 'spawns', label: 'Spawns', color: NODE_COLORS.external },
+    { kind: 'await', label: 'Awaits', color: NODE_COLORS.external },
+  ];
+  for (const { kind, label, color } of kinds) {
+    const syms = project.edges
+      .filter((e) => e.kind === kind && e.source === sym.id)
+      .map((e) => project.symbols.get(e.target))
+      .filter((s): s is CodeSymbol => !!s);
+    if (syms.length) rels.push({ label, color, syms });
+  }
+  if (!rels.length) return null;
+  return (
+    <>
+      {rels.map((r) => (
+        <Section key={r.label} title={r.label} icon={<Crosshair size={13} />}>
+          <div className="flex flex-wrap gap-1.5">
+            {r.syms.map((c) => (
+              <RelChip key={c.id} sym={c} color={r.color} onClick={() => onSelect(c.id)} />
+            ))}
+          </div>
+        </Section>
+      ))}
+    </>
   );
 }
 

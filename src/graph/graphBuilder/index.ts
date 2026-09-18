@@ -80,13 +80,28 @@ export function buildGraph(project: CodeProject, opts: BuildGraphOptions): Graph
 export function nodeCategory(sym: CodeSymbol): NodeFilterKind {
   switch (sym.kind) {
     case 'function': case 'method': return 'function';
-    case 'class': return 'class';
-    case 'variable': return 'variable';
+    case 'class':
+    case 'interface':
+    case 'struct':
+    case 'enum':
+    case 'type':
+    case 'object':
+    case 'module':
+      return 'class';
+    case 'variable':
+    case 'parameter':
+    case 'pointer':
+    case 'reference':
+    case 'borrow':
+      return 'variable';
     case 'loop': return 'loop';
     case 'condition': return 'condition';
     case 'import': return sym.isExternal ? 'external' : 'import';
     case 'return': return 'return';
     case 'throw': case 'try': return 'error';
+    case 'concurrency':
+    case 'external_api':
+      return 'external';
     default: return 'function';
   }
 }
@@ -94,14 +109,32 @@ export function nodeCategory(sym: CodeSymbol): NodeFilterKind {
 function passesLevel(sym: CodeSymbol, level: AbstractionLevel, project: CodeProject): boolean {
   switch (level) {
     case 1:
-      if (sym.kind === 'file' || sym.kind === 'class') return true;
-      if (sym.kind === 'function' || sym.kind === 'method') {
+      if (
+        sym.kind === 'file' ||
+        sym.kind === 'class' ||
+        sym.kind === 'interface' ||
+        sym.kind === 'struct' ||
+        sym.kind === 'enum' ||
+        sym.kind === 'type' ||
+        sym.kind === 'object' ||
+        sym.kind === 'module'
+      ) {
+        return true;
+      }
+      if (sym.kind === 'function' || sym.kind === 'method' || sym.kind === 'concurrency') {
         const parent = sym.parentId ? project.symbols.get(sym.parentId) : null;
         return !parent || parent.kind === 'file' || parent.kind === 'class';
       }
       return false;
     case 2:
-      return sym.kind !== 'variable' && sym.kind !== 'expression';
+      return (
+        sym.kind !== 'variable' &&
+        sym.kind !== 'parameter' &&
+        sym.kind !== 'pointer' &&
+        sym.kind !== 'reference' &&
+        sym.kind !== 'borrow' &&
+        sym.kind !== 'expression'
+      );
     case 3:
       return sym.kind !== 'expression';
     case 4:

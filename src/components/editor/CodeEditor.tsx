@@ -2,6 +2,10 @@ import { useMemo, useCallback, useEffect, useRef } from 'react';
 import CodeMirror, { type ReactCodeMirrorRef } from '@uiw/react-codemirror';
 import { javascript } from '@codemirror/lang-javascript';
 import { python } from '@codemirror/lang-python';
+import { cpp } from '@codemirror/lang-cpp';
+import { java } from '@codemirror/lang-java';
+import { rust } from '@codemirror/lang-rust';
+import { go } from '@codemirror/lang-go';
 import { oneDark } from '@codemirror/theme-one-dark';
 import {
   EditorView,
@@ -71,6 +75,45 @@ const KEYWORDS: Record<string, string[]> = {
     'else', 'try', 'except', 'finally', 'raise', 'lambda', 'yield', 'async', 'await',
     'None', 'True', 'False', 'and', 'or', 'not', 'in', 'is', 'pass', 'break', 'continue',
     'print', 'range', 'len', 'self', 'list', 'dict', 'str', 'int', 'float',
+  ],
+  c: [
+    'int', 'char', 'float', 'double', 'void', 'long', 'short', 'unsigned', 'signed',
+    'struct', 'enum', 'union', 'const', 'static', 'extern', 'sizeof', 'return', 'if',
+    'else', 'for', 'while', 'do', 'switch', 'case', 'break', 'continue', 'goto', 'typedef',
+    'printf', 'scanf', 'malloc', 'free', 'NULL', 'true', 'false',
+  ],
+  cpp: [
+    'int', 'char', 'float', 'double', 'void', 'bool', 'long', 'short', 'unsigned',
+    'struct', 'class', 'enum', 'union', 'namespace', 'template', 'typename', 'const',
+    'static', 'virtual', 'public', 'private', 'protected', 'return', 'if', 'else',
+    'for', 'while', 'do', 'switch', 'case', 'break', 'continue', 'new', 'delete',
+    'std', 'cout', 'cin', 'vector', 'string', 'nullptr', 'auto',
+  ],
+  java: [
+    'public', 'private', 'protected', 'static', 'final', 'abstract', 'class', 'interface',
+    'void', 'int', 'long', 'double', 'float', 'boolean', 'char', 'String', 'return', 'if',
+    'else', 'for', 'while', 'do', 'switch', 'case', 'break', 'continue', 'new', 'extends',
+    'implements', 'import', 'package', 'try', 'catch', 'finally', 'throw', 'throws',
+    'System', 'null', 'true', 'false',
+  ],
+  go: [
+    'package', 'import', 'func', 'var', 'const', 'type', 'struct', 'interface', 'map',
+    'chan', 'go', 'defer', 'return', 'if', 'else', 'for', 'range', 'switch', 'case',
+    'break', 'continue', 'select', 'fallthrough', 'make', 'new', 'append', 'len', 'cap',
+    'nil', 'true', 'false', 'string', 'int', 'bool', 'error',
+  ],
+  rust: [
+    'fn', 'let', 'mut', 'pub', 'struct', 'enum', 'trait', 'impl', 'mod', 'use', 'type',
+    'match', 'if', 'else', 'for', 'while', 'loop', 'return', 'async', 'await', 'move',
+    'ref', 'self', 'Self', 'crate', 'super', 'Vec', 'Option', 'Result', 'Box', 'Some',
+    'None', 'Ok', 'Err', 'String', 'true', 'false', 'println', 'panic', 'unsafe',
+  ],
+  csharp: [
+    'using', 'namespace', 'public', 'private', 'protected', 'internal', 'static', 'readonly',
+    'virtual', 'override', 'abstract', 'sealed', 'class', 'interface', 'struct', 'enum',
+    'void', 'int', 'long', 'double', 'float', 'bool', 'string', 'var', 'return', 'if',
+    'else', 'for', 'while', 'foreach', 'do', 'switch', 'case', 'break', 'continue', 'new',
+    'async', 'await', 'Task', 'null', 'true', 'false', 'get', 'set',
   ],
 };
 
@@ -202,7 +245,15 @@ export function CodeEditor({ onChange }: { onChange?: (code: string) => void }) 
     const langExt =
       language === 'python'
         ? python()
-        : javascript({ jsx: true, typescript: language === 'typescript' });
+        : language === 'c' || language === 'cpp' || language === 'csharp'
+          ? cpp()
+          : language === 'java'
+            ? java()
+            : language === 'rust'
+              ? rust()
+              : language === 'go'
+                ? go()
+                : javascript({ jsx: true, typescript: language === 'typescript' });
     return [
       langExt,
       EditorView.lineWrapping,
@@ -216,8 +267,18 @@ export function CodeEditor({ onChange }: { onChange?: (code: string) => void }) 
     (next: string) => {
       setLanguage(next);
       const name = useStore.getState().activeFileName;
-      const ext = next === 'python' ? '.py' : next === 'json' ? '.json' : '.js';
-      const base = name.replace(/\.(js|jsx|ts|tsx|mjs|cjs|py|json)$/i, '') || 'main';
+      const ext =
+        next === 'python' ? '.py'
+          : next === 'json' ? '.json'
+          : next === 'typescript' ? '.ts'
+          : next === 'c' ? '.c'
+          : next === 'cpp' ? '.cpp'
+          : next === 'java' ? '.java'
+          : next === 'go' ? '.go'
+          : next === 'rust' ? '.rs'
+          : next === 'csharp' ? '.cs'
+          : '.js';
+      const base = name.replace(/\.(js|jsx|ts|tsx|mjs|cjs|py|json|c|h|cpp|cc|cxx|hpp|hxx|java|go|rs|cs)$/i, '') || 'main';
       const newName = base + ext;
       const current = useStore.getState().files;
       const updated = current.map((f) =>

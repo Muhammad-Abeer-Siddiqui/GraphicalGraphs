@@ -44,6 +44,12 @@ const EDGE_ENTRIES: { label: string; color: string }[] = [
   { label: 'Returns', color: '#9affd0' },
   { label: 'Errors', color: '#ff7a7a' },
   { label: 'Data Flow', color: '#5fe0c0' },
+  { label: 'Inherits', color: '#a06bff' },
+  { label: 'Implements', color: '#c08bff' },
+  { label: 'Pointer to', color: '#ff9d5d' },
+  { label: 'Borrows', color: '#46f0a0' },
+  { label: 'Spawns', color: '#ffc24b' },
+  { label: 'Awaits', color: '#38e8ff' },
 ];
 
 const CLOSE_DELAY = 160;
