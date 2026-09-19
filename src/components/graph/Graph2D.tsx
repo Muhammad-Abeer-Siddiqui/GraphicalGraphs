@@ -8,6 +8,8 @@ import {
   type Node,
   type Edge,
   type NodeMouseHandler,
+  type OnNodesChange,
+  applyNodeChanges,
   ReactFlowProvider,
   useReactFlow,
 } from '@xyflow/react';
@@ -66,12 +68,15 @@ function Graph2DInner() {
   const { fitView, setCenter } = useReactFlow();
   const containerRef = useRef<HTMLDivElement>(null);
 
+  // Track user-dragged node positions so they survive re-renders
+  const draggedPositions = useRef<Record<string, { x: number; y: number }>>({});
+
   const rfNodes = useMemo<Node[]>(() => {
     const positions = applyLayout({ nodes, edges }, layout);
     return nodes.map((n) => ({
       id: n.id,
       type: 'code',
-      position: positions[n.id] ?? { x: Math.random() * 400, y: Math.random() * 400 },
+      position: draggedPositions.current[n.id] ?? positions[n.id] ?? { x: Math.random() * 400, y: Math.random() * 400 },
       data: n as any,
       draggable: true,
     }));
@@ -101,6 +106,7 @@ function Graph2DInner() {
   useEffect(() => {
     if (didFit.current === rebuildKey) return;
     didFit.current = rebuildKey;
+    draggedPositions.current = {};
     const t = setTimeout(() => fitView({ padding: 0.2, duration: 400 }), 60);
     return () => clearTimeout(t);
   }, [rebuildKey, fitView]);
@@ -118,6 +124,17 @@ function Graph2DInner() {
       setSelectedEdgeId(edge.id);
     },
     [setSelectedEdgeId],
+  );
+
+  const onNodesChange: OnNodesChange = useCallback(
+    (changes) => {
+      for (const change of changes) {
+        if (change.type === 'position' && change.position) {
+          draggedPositions.current[change.id] = change.position;
+        }
+      }
+    },
+    [],
   );
 
   // Auto-focus on selected node when setting enables it & not during exec.
@@ -143,6 +160,7 @@ function Graph2DInner() {
         edges={rfEdges}
         nodeTypes={nodeTypes}
         edgeTypes={edgeTypes}
+        onNodesChange={onNodesChange}
         onNodeClick={onNodeClick}
         onEdgeClick={onEdgeClick}
         onPaneClick={() => setSelectedNodeId(null)}
