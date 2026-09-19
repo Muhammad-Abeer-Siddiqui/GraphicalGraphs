@@ -1,4 +1,4 @@
-import { useMemo, useCallback, useEffect, useRef } from 'react';
+import { useMemo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   ReactFlow,
   Background,
@@ -68,19 +68,33 @@ function Graph2DInner() {
   const { fitView, setCenter } = useReactFlow();
   const containerRef = useRef<HTMLDivElement>(null);
 
-  // Track user-dragged node positions so they survive re-renders
-  const draggedPositions = useRef<Record<string, { x: number; y: number }>>({});
-
-  const rfNodes = useMemo<Node[]>(() => {
+  // Build initial nodes from layout, then let ReactFlow manage positions via state
+  const initialNodes = useMemo<Node[]>(() => {
     const positions = applyLayout({ nodes, edges }, layout);
     return nodes.map((n) => ({
       id: n.id,
       type: 'code',
-      position: draggedPositions.current[n.id] ?? positions[n.id] ?? { x: Math.random() * 400, y: Math.random() * 400 },
+      position: positions[n.id] ?? { x: Math.random() * 400, y: Math.random() * 400 },
       data: n as any,
       draggable: true,
     }));
   }, [nodes, edges, layout]);
+
+  const [rfNodes, setRfNodes] = useState<Node[]>(initialNodes);
+
+  // Sync nodes from layout when graph rebuilds (new file/analysis/layout change)
+  const rebuildKey = useMemo(
+    () => `${nodes.length}-${edges.length}-${layout}-${focusScopeId ?? ''}`,
+    [nodes.length, edges.length, layout, focusScopeId],
+  );
+  const didFit = useRef<string>('');
+  useEffect(() => {
+    if (didFit.current === rebuildKey) return;
+    didFit.current = rebuildKey;
+    setRfNodes(initialNodes);
+    const t = setTimeout(() => fitView({ padding: 0.2, duration: 400 }), 60);
+    return () => clearTimeout(t);
+  }, [rebuildKey, fitView, initialNodes]);
 
   const rfEdges = useMemo<Edge[]>(() => {
     return edges.map((e) => ({
@@ -97,19 +111,12 @@ function Graph2DInner() {
     }));
   }, [edges, settings.animation]);
 
-  // Re-fit when graph rebuilds (new file/analysis) — but not on every render.
-  const rebuildKey = useMemo(
-    () => `${nodes.length}-${edges.length}-${layout}-${focusScopeId ?? ''}`,
-    [nodes.length, edges.length, layout, focusScopeId],
+  const onNodesChange: OnNodesChange = useCallback(
+    (changes) => {
+      setRfNodes((nds) => applyNodeChanges(changes, nds));
+    },
+    [],
   );
-  const didFit = useRef<string>('');
-  useEffect(() => {
-    if (didFit.current === rebuildKey) return;
-    didFit.current = rebuildKey;
-    draggedPositions.current = {};
-    const t = setTimeout(() => fitView({ padding: 0.2, duration: 400 }), 60);
-    return () => clearTimeout(t);
-  }, [rebuildKey, fitView]);
 
   const onNodeClick: NodeMouseHandler = useCallback(
     (_ev, node) => {
@@ -124,17 +131,6 @@ function Graph2DInner() {
       setSelectedEdgeId(edge.id);
     },
     [setSelectedEdgeId],
-  );
-
-  const onNodesChange: OnNodesChange = useCallback(
-    (changes) => {
-      for (const change of changes) {
-        if (change.type === 'position' && change.position) {
-          draggedPositions.current[change.id] = change.position;
-        }
-      }
-    },
-    [],
   );
 
   // Auto-focus on selected node when setting enables it & not during exec.
