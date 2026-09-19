@@ -104,7 +104,11 @@ export class EditorPage {
 
   async waitForGraphLoaded() {
     await this.page.waitForSelector('.react-flow', { state: 'visible', timeout: 10000 });
-    await this.page.waitForTimeout(500);
+    await this.page.waitForFunction(() => {
+      const flow = document.querySelector('.react-flow');
+      if (!flow) return false;
+      return flow.querySelector('.react-flow__nodes') !== null;
+    }, { timeout: 10000 });
   }
 
   async switchTo2D() {

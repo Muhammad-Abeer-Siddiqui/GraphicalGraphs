@@ -6,27 +6,35 @@
  * Generates a markdown report from Playwright test results
  */
 
-const fs = require('fs');
-const path = require('path');
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const RESULTS_FILE = path.join(__dirname, '..', 'test-results', 'results.json');
 const TEMPLATE_FILE = path.join(__dirname, '..', 'e2e', 'REPORT_TEMPLATE.md');
 const OUTPUT_FILE = path.join(__dirname, '..', 'TEST_REPORT.md');
 
+function getPlaywrightVersion() {
+  try {
+    const pkgPath = path.join(__dirname, '..', 'node_modules', '@playwright', 'test', 'package.json');
+    return JSON.parse(fs.readFileSync(pkgPath, 'utf-8')).version;
+  } catch {
+    return 'unknown';
+  }
+}
+
 function generateReport() {
-  // Check if results file exists
   if (!fs.existsSync(RESULTS_FILE)) {
     console.log('No test results found. Run tests first with: npm run test:e2e');
     process.exit(1);
   }
 
-  // Read results
   const results = JSON.parse(fs.readFileSync(RESULTS_FILE, 'utf-8'));
-
-  // Read template
   const template = fs.readFileSync(TEMPLATE_FILE, 'utf-8');
 
-  // Calculate statistics
   const stats = {
     total: results.suites?.reduce((acc, suite) => acc + (suite.specs?.length || 0), 0) || 0,
     passed: 0,
@@ -35,17 +43,23 @@ function generateReport() {
     flaky: 0,
   };
 
-  // Count results
+  const passedTests = [];
+  const failedTests = [];
+  const skippedTests = [];
+
   if (results.suites) {
     results.suites.forEach(suite => {
       if (suite.specs) {
         suite.specs.forEach(spec => {
           if (spec.ok) {
             stats.passed++;
+            passedTests.push(`- ✅ ${spec.title}`);
           } else if (spec.skipped) {
             stats.skipped++;
+            skippedTests.push(`- ⏭️ ${spec.title}`);
           } else {
             stats.failed++;
+            failedTests.push(`- ❌ ${spec.title}`);
           }
         });
       }
@@ -54,49 +68,6 @@ function generateReport() {
 
   const passRate = stats.total > 0 ? ((stats.passed / stats.total) * 100).toFixed(1) : 0;
 
-  // Build passed tests list
-  const passedTests = [];
-  if (results.suites) {
-    results.suites.forEach(suite => {
-      if (suite.specs) {
-        suite.specs.forEach(spec => {
-          if (spec.ok) {
-            passedTests.push(`- ✅ ${spec.title}`);
-          }
-        });
-      }
-    });
-  }
-
-  // Build failed tests list
-  const failedTests = [];
-  if (results.suites) {
-    results.suites.forEach(suite => {
-      if (suite.specs) {
-        suite.specs.forEach(spec => {
-          if (!spec.ok && !spec.skipped) {
-            failedTests.push(`- ❌ ${spec.title}`);
-          }
-        });
-      }
-    });
-  }
-
-  // Build skipped tests list
-  const skippedTests = [];
-  if (results.suites) {
-    results.suites.forEach(suite => {
-      if (suite.specs) {
-        suite.specs.forEach(spec => {
-          if (spec.skipped) {
-            skippedTests.push(`- ⏭️ ${spec.title}`);
-          }
-        });
-      }
-    });
-  }
-
-  // Replace template variables
   let report = template
     .replace('{{DATE}}', new Date().toISOString().split('T')[0])
     .replace('{{DURATION}}', results.stats?.duration ? `${(results.stats.duration / 1000).toFixed(1)}s` : 'N/A')
@@ -112,11 +83,10 @@ function generateReport() {
     .replace('{{SKIPPED_TESTS}}', skippedTests.join('\n') || 'None')
     .replace('{{OS}}', process.platform)
     .replace('{{NODE_VERSION}}', process.version)
-    .replace('{{PLAYWRIGHT_VERSION}}', '1.48.0')
+    .replace('{{PLAYWRIGHT_VERSION}}', getPlaywrightVersion())
     .replace('{{BROWSER}}', 'Chromium')
     .replace('{{RECOMMENDATIONS}}', generateRecommendations(stats));
 
-  // Write report
   fs.writeFileSync(OUTPUT_FILE, report);
 
   console.log(`Report generated: ${OUTPUT_FILE}`);
@@ -150,9 +120,4 @@ function generateRecommendations(stats) {
   return recommendations.length > 0 ? recommendations.join('\n') : 'No recommendations at this time.';
 }
 
-// Run if called directly
-if (require.main === module) {
-  generateReport();
-}
-
-module.exports = { generateReport };
+generateReport();

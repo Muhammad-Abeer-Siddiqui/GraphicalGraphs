@@ -2,7 +2,7 @@ import { defineConfig, devices } from '@playwright/test';
 
 /**
  * CodeMind 3D — Playwright E2E Configuration
- * Uses system Chrome for testing
+ * Uses system Edge locally, bundled Chromium in CI
  */
 export default defineConfig({
   testDir: './e2e',
@@ -25,7 +25,10 @@ export default defineConfig({
   projects: [
     {
       name: 'chromium',
-      use: { ...devices['Desktop Chrome'], channel: 'msedge' },
+      use: {
+        ...devices['Desktop Chrome'],
+        ...(process.env.CI ? {} : { channel: 'msedge' }),
+      },
     },
   ],
   webServer: {

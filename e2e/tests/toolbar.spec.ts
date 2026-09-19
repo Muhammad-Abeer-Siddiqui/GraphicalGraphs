@@ -71,6 +71,9 @@ test.describe('Toolbar Controls', () => {
   test('should filter symbols via toolbar search', async ({ page }) => {
     const searchInput = page.locator('input[placeholder="Find symbol…"]').first();
     await searchInput.fill('fibonacci');
-    await page.waitForTimeout(500);
+    await page.waitForFunction(() => {
+      const input = document.querySelector('input[placeholder="Find symbol…"]') as HTMLInputElement;
+      return input && input.value === 'fibonacci';
+    }, { timeout: 5000 });
   });
 });
