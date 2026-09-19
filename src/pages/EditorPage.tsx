@@ -8,7 +8,7 @@
  * search) are component-level features, not routes.
  */
 
-import { useEffect, useRef, useState, lazy, Suspense } from 'react';
+import { useEffect, useRef, useState, useCallback, lazy, Suspense } from 'react';
 import { Link } from 'react-router-dom';
 import { useStore } from '@/store';
 import { useAppController } from '@/hooks/useAppController';
@@ -50,7 +50,45 @@ export function EditorPage() {
   const [showSearch, setShowSearch] = useState(false);
   const [mobileTab, setMobileTab] = useState<'graph' | 'code' | 'inspector'>('graph');
   const graphWrapRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const isMobile = useMediaQuery('(max-width: 1023px)');
+
+  // --- Panel resize drag logic ---
+  const dragging = useRef(false);
+  const dragStartX = useRef(0);
+  const dragStartSize = useRef(0);
+
+  const onDividerMouseDown = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    dragging.current = true;
+    dragStartX.current = e.clientX;
+    dragStartSize.current = settings.panelSize;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+  }, [settings.panelSize]);
+
+  useEffect(() => {
+    const onMouseMove = (e: MouseEvent) => {
+      if (!dragging.current || !contentRef.current) return;
+      const rect = contentRef.current.getBoundingClientRect();
+      const dx = e.clientX - dragStartX.current;
+      const newSize = dragStartSize.current + dx / rect.width;
+      const clamped = Math.min(0.75, Math.max(0.1, newSize));
+      useStore.getState().setSetting('panelSize', clamped);
+    };
+    const onMouseUp = () => {
+      if (!dragging.current) return;
+      dragging.current = false;
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+  }, []);
 
   const ctrl = useAppController();
 
@@ -258,11 +296,19 @@ export function EditorPage() {
           </nav>
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1">
+        <div ref={contentRef} className="flex min-h-0 flex-1">
           {/* Editor + file explorer */}
-          <div className="flex min-w-0 flex-col border-r border-space-700" style={{ width: `${settings.panelSize * 100}%` }}>
+          <div className="flex min-w-0 flex-col" style={{ width: `${settings.panelSize * 100}%` }}>
             <FileExplorer onSwitch={ctrl.switchFile} onAdd={ctrl.addFiles} onRemove={ctrl.removeFile} />
             <CodeEditor onChange={ctrl.onCodeChange} />
+          </div>
+
+          {/* Draggable divider */}
+          <div
+            onMouseDown={onDividerMouseDown}
+            className="group relative z-10 w-[5px] shrink-0 cursor-col-resize bg-space-700 transition-colors hover:bg-plasma-blue/60 active:bg-plasma-blue"
+          >
+            <div className="pointer-events-none absolute inset-y-0 left-1/2 -translate-x-1/2 w-px bg-space-500/50 group-hover:bg-transparent" />
           </div>
 
           {/* Visualization */}
