@@ -41,6 +41,10 @@ export function categoryOf(sym: CodeSymbol): NodeFilterKind {
     case 'concurrency':
     case 'external_api':
       return 'external';
+    case 'expression':
+      return 'call';
+    case 'file':
+      return 'dependency';
     default:
       return 'function';
   }
@@ -81,6 +85,23 @@ export function edgeFromCodeEdge(e: CodeEdge): GraphEdgeData {
   };
 }
 
+/** Which filter hides an edge, for relationships that are not drawn as nodes. */
+export function edgeCategory(kind: GraphEdgeData['kind']): NodeFilterKind | null {
+  switch (kind) {
+    case 'call':
+    case 'recursion':
+    case 'unknown':
+      return 'call';
+    case 'data-flow':
+      return 'data-flow';
+    case 'imports':
+    case 'depends-on':
+      return 'dependency';
+    default:
+      return null;
+  }
+}
+
 /** Decide if an edge should appear in a given graph view. */
 export function edgeVisibleInView(e: GraphEdgeData, view: import('@/types/graph').GraphView): boolean {
   switch (view) {
@@ -91,7 +112,7 @@ export function edgeVisibleInView(e: GraphEdgeData, view: import('@/types/graph'
     case 'data-flow':
       return e.kind === 'data-flow';
     case 'dependency':
-      return ['imports', 'depends-on', 'inherits', 'instance-of'].includes(e.kind);
+      return ['imports', 'depends-on', 'inherits', 'implements', 'instance-of'].includes(e.kind);
     case 'symbol':
       return ['contains', 'call'].includes(e.kind);
     case 'all':

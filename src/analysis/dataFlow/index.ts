@@ -14,10 +14,26 @@
  */
 
 import type { CodeProject, CodeSymbol, CodeEdge } from '@/types/ir';
-import { uid } from '@/utils/id';
+import { hashId } from '@/utils/id';
 
 export function enrichWithDataFlow(project: CodeProject): void {
-  const variables = [...project.symbols.values()].filter((s) => s.kind === 'variable');
+  const variables = [...project.symbols.values()].filter((s) => VALUE_KINDS.has(s.kind));
+  const fileByPath = new Map(project.files.map((f) => [f.path, f]));
+  const functionOf = (sym: CodeSymbol): string | null => {
+    let cur = sym.parentId ? project.symbols.get(sym.parentId) : undefined;
+    while (cur && cur.kind !== 'function' && cur.kind !== 'method') cur = cur.parentId ? project.symbols.get(cur.parentId) : undefined;
+    return cur?.id ?? null;
+  };
+  /** A binding is readable from its own function and from anything nested inside it. */
+  const visibleFrom = (decl: CodeSymbol, use: CodeSymbol): boolean => {
+    const owner = functionOf(decl);
+    let scope = functionOf(use);
+    while (owner !== scope) {
+      if (scope === null) return false;
+      scope = functionOf(project.symbols.get(scope)!);
+    }
+    return true;
+  };
   const byName = new Map<string, CodeSymbol[]>();
   for (const v of variables) {
     const arr = byName.get(v.name) ?? [];
@@ -28,7 +44,7 @@ export function enrichWithDataFlow(project: CodeProject): void {
   // For each variable, look at the RHS expression text (captured in source slice via
   // metadata) and link to variables it reads.
   for (const v of variables) {
-    const rhs = (v.metadata?.value as string | undefined) ?? readRhs(project, v);
+    const rhs = (v.metadata?.value as string | undefined) ?? readRhs(fileByPath.get(v.file)?.source, v);
     if (!rhs) continue;
     const refs = referencedNames(rhs);
     for (const name of refs) {
@@ -36,11 +52,11 @@ export function enrichWithDataFlow(project: CodeProject): void {
       if (!candidates) continue;
       // link to the most recent (textually preceding) declaration in same scope/file
       const prior = candidates
-        .filter((c) => c.file === v.file && c.range.start < v.range.start)
+        .filter((c) => c.file === v.file && c.range.start < v.range.start && visibleFrom(c, v))
         .sort((a, b) => b.range.start - a.range.start)[0];
       if (prior && prior.id !== v.id) {
         project.edges.push({
-          id: uid('edge'),
+          id: `edge_${hashId(`${prior.id}>${v.id}>data-flow>${name}`)}`,
           source: prior.id,
           target: v.id,
           kind: 'data-flow',
@@ -52,19 +68,21 @@ export function enrichWithDataFlow(project: CodeProject): void {
     }
   }
 
-  // Track mutations: a variable appearing as LHS of more than one assignment.
+  // Track mutations: a name assigned more than once within the same function.
   for (const arr of byName.values()) {
-    if (arr.length > 1) {
-      for (const v of arr) v.mutationCount = arr.length;
+    for (const v of arr) {
+      const count = arr.filter((o) => o.file === v.file && functionOf(o) === functionOf(v)).length;
+      if (count > 1) v.mutationCount = count;
     }
   }
 }
 
-function readRhs(project: CodeProject, v: CodeSymbol): string | null {
-  const file = project.files.find((f) => f.path === v.file);
-  if (!file) return null;
+const VALUE_KINDS = new Set(['variable', 'pointer', 'reference', 'borrow']);
+
+function readRhs(source: string | undefined, v: CodeSymbol): string | null {
+  if (source === undefined) return null;
   // slice the source between name and end of the declaration
-  const slice = file.source.slice(v.range.start, v.range.end);
+  const slice = source.slice(v.range.start, v.range.end);
   const eqIdx = slice.indexOf('=');
   if (eqIdx < 0) return null;
   return slice.slice(eqIdx + 1);
@@ -74,6 +92,7 @@ const NAME_RE = /[A-Za-z_$][A-Za-z0-9_$]*/g;
 
 function referencedNames(text: string): string[] {
   const out = new Set<string>();
+  text = text.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, ' '); // words inside strings are not reads
   let m: RegExpExecArray | null;
   NAME_RE.lastIndex = 0;
   while ((m = NAME_RE.exec(text))) {

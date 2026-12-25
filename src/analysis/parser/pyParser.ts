@@ -1,31 +1,21 @@
 /**
- * Python parser — a purpose-built tokenizer + recursive-descent parser.
+ * Python parser — a purpose-built tokenizer + logical-line parser.
  *
- * Python is whitespace-significant, so we track indentation levels to recover block
- * structure (mirroring how the interpreter builds the AST). This is intentionally a
- * focused subset that captures the constructs CodeMind 3D cares about: functions,
- * classes, assignments, control flow (if/for/while/try/with), imports, returns,
- * calls and references. It degrades gracefully on code it doesn't understand rather
- * than throwing.
+ * Python is whitespace-significant, so the source is first cut into *logical lines*
+ * (a statement that spans brackets or a trailing backslash is one line) and block
+ * structure is recovered from their indentation. This is intentionally a focused
+ * subset that captures the constructs CodeMind 3D cares about: functions, classes,
+ * assignments, control flow (if/for/while/try/with/match), imports, returns and calls.
+ * It degrades gracefully on code it doesn't understand rather than throwing.
  */
 
 import type { SourceParser, ParserResult, RawSymbol, RawEdge } from './types';
-import type { ConditionInfo, LoopInfo, SourceRange, EdgeKind } from '@/types/ir';
+import type { ConditionInfo, Diagnostic, LoopInfo, SourceRange, EdgeKind, SymbolKind } from '@/types/ir';
 import { buildLineMap } from '@/utils/source';
-import { countLines } from '@/utils/source';
 
 /* ----------------------------- Tokens ----------------------------- */
 
-type TokType =
-  | 'keyword'
-  | 'name'
-  | 'number'
-  | 'string'
-  | 'op'
-  | 'nl'
-  | 'indent'
-  | 'dedent'
-  | 'eof';
+type TokType = 'keyword' | 'name' | 'number' | 'string' | 'op';
 
 interface Tok {
   type: TokType;
@@ -35,10 +25,11 @@ interface Tok {
   col: number; // 1-based
 }
 
-interface Cursor {
-  offset: number;
-  line: number;
-  col: number;
+/** One logical line: tokens [from, to) at a given indentation. */
+interface Line {
+  indent: number;
+  from: number;
+  to: number;
 }
 
 const KEYWORDS = new Set([
@@ -48,820 +39,483 @@ const KEYWORDS = new Set([
   'and', 'or', 'not', 'None', 'True', 'False',
 ]);
 
-const OP_CHARS = new Set('()[]{}.,:;=+-*/%<>!&|^~@');
-const DEDENT_ALIAS = '__DEDENT__';
+const MULTI_OPS = [
+  '**=', '//=', '<<=', '>>=', '...', '->', ':=', '**', '//', '<<', '>>', '==', '!=', '<=', '>=',
+  '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '@=',
+];
+
+const ASSIGN_OPS = new Set(['=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '**=', '//=', '<<=', '>>=', '@=']);
 
 /* ----------------------------- Tokenizer ----------------------------- */
 
-function tokenize(src: string): Tok[] {
+function tokenize(src: string): { toks: Tok[]; lines: Line[]; unclosed: Tok | null } {
   const toks: Tok[] = [];
+  const lines: Line[] = [];
+  const open: Tok[] = []; // unclosed brackets: newlines inside them are insignificant
+  const n = src.length;
   let i = 0;
   let line = 1;
-  let col = 1;
   let lineStart = 0;
-  const n = src.length;
+  let from = 0; // first token of the current logical line
+  let indent = 0;
 
-  const push = (type: TokType, value: string, start: Cursor) => {
-    toks.push({ type, value, offset: start.offset, line: start.line, col: start.col });
+  const endLine = () => {
+    if (toks.length > from) lines.push({ indent, from, to: toks.length });
+    from = toks.length;
   };
-
-  // indentation tracking
-  const indentStack: number[] = [0];
-  let pendingDedents = 0;
 
   while (i < n) {
     const c = src[i];
 
-    // newline (handle \r\n)
-    if (c === '\n' || c === '\r') {
-      if (c === '\r' && src[i + 1] === '\n') i++;
+    if (c === '\n') {
+      if (!open.length) endLine();
       i++;
       line++;
-      col = 1;
       lineStart = i;
-      // skip blank lines and comments
-      let j = i;
-      while (j < n && (src[j] === ' ' || src[j] === '\t')) j++;
-      if (j >= n || src[j] === '\n' || src[j] === '\r' || src[j] === '#') {
-        continue;
-      }
-      // measure indentation of current logical line
-      const indent = measureIndent(src, i, n);
-      const top = indentStack[indentStack.length - 1];
-      if (indent > top) {
-        indentStack.push(indent);
-        push('indent', '', { offset: i, line, col });
-      } else if (indent < top) {
-        while (indentStack[indentStack.length - 1] > indent) {
-          indentStack.pop();
-          pendingDedents++;
-        }
-        // emit dedents before continuing; but we also need the newline token
-      }
-      if (pendingDedents > 0) {
-        while (pendingDedents > 0) {
-          pendingDedents--;
-          push('dedent', DEDENT_ALIAS, { offset: i, line, col });
-        }
-      }
-      // Each logical line boundary emits an 'nl' token so statement parsers that
-      // consume up to a newline (return / raise / skipLine) terminate correctly.
-      push('nl', '', { offset: i, line, col });
       continue;
     }
-
-    // whitespace
-    if (c === ' ' || c === '\t') {
-      i++;
-      col++;
+    if (c === '\\' && /^\\\r?\n/.test(src.slice(i, i + 3))) { // explicit continuation
+      i = src.indexOf('\n', i) + 1;
+      line++;
+      lineStart = i;
       continue;
     }
-
-    // comment
     if (c === '#') {
       while (i < n && src[i] !== '\n') i++;
       continue;
     }
+    if (/\s/.test(c)) { i++; continue; }
 
-    const start: Cursor = { offset: i, line, col };
+    // The first token of a logical line fixes its indentation.
+    if (toks.length === from) {
+      indent = 0;
+      for (let k = lineStart; k < i; k++) indent = src[k] === '\t' ? (Math.floor(indent / 8) + 1) * 8 : indent + 1;
+    }
 
-    // string literal
-    if (c === '"' || c === "'") {
-      const quote = c;
-      let quoteLen = 1;
-      if (src[i + 1] === quote && src[i + 2] === quote) quoteLen = 3;
-      i += quoteLen;
-      while (i < n) {
-        if (src[i] === '\\') {
-          i += 2;
-          continue;
-        }
-        if (src[i] === quote) {
-          if (quoteLen === 3) {
-            if (src[i + 1] === quote && src[i + 2] === quote) {
-              i += 3;
-              break;
-            }
-          } else {
-            i++;
-            break;
-          }
-        }
+    const at = { offset: i, line, col: i - lineStart + 1 };
+    const push = (type: TokType) => toks.push({ type, value: src.slice(at.offset, i), ...at });
+
+    // string literal, with any prefix (f, r, b, rb, …)
+    const str = /^[A-Za-z]{0,2}("""|'''|"|')/.exec(src.slice(i, i + 5));
+    if (str) {
+      const quote = str[1];
+      i += str[0].length;
+      while (i < n && !src.startsWith(quote, i)) {
         if (src[i] === '\n') {
+          if (quote.length === 1) break; // unterminated
           line++;
-          col = 1;
+          lineStart = i + 1;
+        }
+        if (src[i] === '\\' && i + 1 < n) {
+          i++;
+          if (src[i] === '\n') { line++; lineStart = i + 1; }
         }
         i++;
       }
-      push('string', src.slice(start.offset, i), start);
+      if (src.startsWith(quote, i)) i += quote.length;
+      push('string');
       continue;
     }
 
-    // number
     if (/[0-9]/.test(c) || (c === '.' && /[0-9]/.test(src[i + 1] ?? ''))) {
-      while (i < n && /[0-9a-fA-FxXoObBeE._j]/.test(src[i])) i++;
-      push('number', src.slice(start.offset, i), start);
+      while (i < n && /[\w.]/.test(src[i])) i++;
+      push('number');
       continue;
     }
 
-    // name / keyword
-    if (/[A-Za-z_]/.test(c)) {
-      while (i < n && /[A-Za-z0-9_]/.test(src[i])) i++;
-      const word = src.slice(start.offset, i);
-      push(KEYWORDS.has(word) ? 'keyword' : 'name', word, start);
+    const word = /^[\p{L}_][\p{L}\p{N}_]*/u.exec(src.slice(i, i + 256));
+    if (word) {
+      i += word[0].length;
+      push(KEYWORDS.has(word[0]) ? 'keyword' : 'name');
       continue;
     }
 
-    // operators
-    if (OP_CHARS.has(c)) {
-      // multi-char ops
-      const two = src.slice(i, i + 2);
-      const three = src.slice(i, i + 3);
-      const multiOps = ['**=', '//=', '<<=', '>>=', '...', '->', ':=', '**', '//', '<<', '>>', '==', '!=', '<=', '>=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '@=', '===']; // last for safety
-      let matched = '';
-      if (multiOps.includes(three)) matched = three;
-      else if (multiOps.includes(two)) matched = two;
-      if (matched) {
-        i += matched.length;
-        push('op', matched, start);
-      } else {
-        i++;
-        push('op', c, start);
-      }
-      continue;
-    }
-
-    // unknown char — skip
-    i++;
-    col++;
+    const multi = MULTI_OPS.find((op) => src.startsWith(op, i));
+    i += multi ? multi.length : 1;
+    push('op');
+    const t = toks[toks.length - 1];
+    if ('([{'.includes(t.value)) open.push(t);
+    else if (')]}'.includes(t.value)) open.pop();
   }
-
-  while (indentStack.length > 1) {
-    indentStack.pop();
-    push('dedent', DEDENT_ALIAS, { offset: n, line, col });
-  }
-  push('eof', '', { offset: n, line, col });
-  return toks;
-}
-
-function measureIndent(src: string, from: number, n: number): number {
-  let indent = 0;
-  let i = from;
-  while (i < n) {
-    const c = src[i];
-    if (c === ' ') indent++;
-    else if (c === '\t') indent += 4;
-    else break;
-    i++;
-  }
-  return indent;
+  endLine();
+  return { toks, lines, unclosed: open[0] ?? null };
 }
 
 /* ----------------------------- Parser ----------------------------- */
 
+const clip = (s: string, n = 40): string => {
+  const flat = s.replace(/\s+/g, ' ').trim();
+  return flat.length > n ? `${flat.slice(0, n - 1)}…` : flat;
+};
+
 class PyParser {
   private toks: Tok[] = [];
-  private pos = 0;
+  private lines: Line[] = [];
   private src = '';
-  private lineStarts: number[] = [];
   private symbols: RawSymbol[] = [];
   private edges: RawEdge[] = [];
   private idc = 0;
-  private scopeStack: string[] = [];
-  private fileId = '';
 
   parse(src: string, filePath: string): ParserResult {
     this.src = src;
-    this.lineStarts = buildLineMap(src);
-    this.toks = tokenize(src);
-    this.pos = 0;
-    this.idc = 0;
-    this.symbols = [];
-    this.edges = [];
-    this.scopeStack = [];
+    const { toks, lines, unclosed } = tokenize(src);
+    this.toks = toks;
+    this.lines = lines;
+    const diagnostics: Diagnostic[] = [];
+    if (unclosed) {
+      diagnostics.push({ level: 'error', message: `'${unclosed.value}' on line ${unclosed.line} was never closed. The graph may be incomplete.`, line: unclosed.line });
+    }
 
-    const fileId = this.newId('file');
-    this.fileId = fileId;
-    this.addSymbol({
-      id: fileId, kind: 'file', name: filePath,
-      range: fullRange(src, this.lineStarts),
-      parentId: null, metadata: {},
+    const id = this.newId('file');
+    this.symbols.push({
+      id, kind: 'file', name: filePath, parentId: null, metadata: {},
+      range: { start: 0, end: src.length, lineStart: 1, lineEnd: buildLineMap(src).length, columnStart: 1, columnEnd: 1 },
     });
-    this.scopeStack.push(fileId);
-
-    this.parseSuiteBody(0, fileId);
-    return { symbols: this.symbols, edges: this.edges, diagnostics: [] };
+    this.parseLines(0, lines.length, id, false);
+    return { symbols: this.symbols, edges: this.edges, diagnostics };
   }
+
+  /* ---------- primitives ---------- */
 
   private newId(t: string): string {
-    this.idc++;
-    return `${t}${this.idc}`;
+    return `${t}${++this.idc}`;
   }
 
-  private peek(k = 0): Tok {
-    return this.toks[Math.min(this.pos + k, this.toks.length - 1)];
+  private is(i: number, to: number, value: string): boolean {
+    return i < to && this.toks[i].type !== 'string' && this.toks[i].value === value;
   }
 
-  private next(): Tok {
-    return this.toks[this.pos++];
-  }
-
-  private atEnd(): boolean {
-    return this.peek().type === 'eof';
-  }
-
-  private atDedent(): boolean {
-    return this.peek().type === 'dedent';
-  }
-
-  private range(start: Cursor, end: Cursor): SourceRange {
+  /** Source span covering tokens [from, to). */
+  private span(from: number, to: number): SourceRange {
+    const a = this.toks[from];
+    const b = this.toks[Math.max(from, to - 1)];
+    const rows = b.value.split('\n');
     return {
-      start: start.offset,
-      end: end.offset,
-      lineStart: start.line,
-      lineEnd: end.line,
-      columnStart: start.col,
-      columnEnd: end.col,
+      start: a.offset,
+      end: b.offset + b.value.length,
+      lineStart: a.line,
+      lineEnd: b.line + rows.length - 1,
+      columnStart: a.col,
+      columnEnd: (rows.length > 1 ? 1 : b.col) + rows[rows.length - 1].length,
     };
   }
 
-  private addSymbol(s: RawSymbol): string {
-    this.symbols.push(s);
-    return s.id;
+  private text(from: number, to: number): string {
+    if (to <= from) return '';
+    const r = this.span(from, to);
+    return this.src.slice(r.start, r.end);
   }
 
-  private addEdge(source: string | null, target: string, kind: EdgeKind, label?: string): void {
+  private emit(tag: string, kind: SymbolKind, name: string, range: SourceRange, parentId: string, extra: Partial<RawSymbol> = {}): RawSymbol {
+    const sym: RawSymbol = { id: this.newId(tag), kind, name, range, parentId, metadata: {}, ...extra };
+    this.symbols.push(sym);
+    this.addEdge(parentId, sym.id, 'contains');
+    return sym;
+  }
+
+  private addEdge(source: string, target: string, kind: EdgeKind, label?: string): void {
     this.edges.push({ source, target, kind, label, confidence: 'high' });
   }
 
-  private get parent(): string {
-    return this.scopeStack[this.scopeStack.length - 1] ?? this.fileId;
-  }
-
-  /* ---------- suite (block) ---------- */
-
-  private parseSuiteBody(level: number, parentId: string): void {
-    // body until a dedent (relative to level) or eof
-    while (!this.atEnd()) {
-      if (this.peek().type === 'dedent') {
-        if (level > 0) {
-          this.next(); // consume dedent
-          return;
-        }
-        // top-level stray dedent
-        this.next();
-        continue;
-      }
-      if (this.peek().type === 'indent') {
-        this.next();
-        continue;
-      }
-      const before = this.pos;
-      const consumed = this.parseStatement(parentId);
-      if (!consumed) {
-        // skip a line we didn't understand
-        if (this.pos === before) {
-          this.skipLine();
-        }
-      }
-      // consume trailing dedents at this level
-      while (this.peek().type === 'dedent' && level > 0) {
-        this.next();
-        return;
-      }
-    }
-  }
-
-  private skipLine(): void {
-    while (!this.atEnd() && this.peek().type !== 'nl' && this.peek().type !== 'eof') this.next();
-    while (this.peek().type === 'nl') this.next();
-    while (this.peek().type === 'indent') this.next();
-  }
-
-  private parseStatement(parentId: string): boolean {
-    const tok = this.peek();
-    const start = { offset: tok.offset, line: tok.line, col: tok.col };
-
-    switch (tok.type === 'keyword' ? tok.value : '') {
-      case 'def':
-        this.parseFunc(parentId, start);
-        return true;
-      case 'class':
-        this.parseClass(parentId, start);
-        return true;
-      case 'import':
-        this.parseImport(parentId, start);
-        return true;
-      case 'from':
-        this.parseFromImport(parentId, start);
-        return true;
-      case 'if':
-        this.parseIf(parentId, start);
-        return true;
-      case 'for':
-        this.parseFor(parentId, start);
-        return true;
-      case 'while':
-        this.parseWhile(parentId, start);
-        return true;
-      case 'try':
-        this.parseTry(parentId, start);
-        return true;
-      case 'with':
-        this.parseWith(parentId, start);
-        return true;
-      case 'return':
-        this.parseReturn(parentId, start);
-        return true;
-      case 'raise':
-        this.parseRaise(parentId, start);
-        return true;
-      case 'async':
-        // async def / async with / async for
-        if (this.peek(1).value === 'def') {
-          this.parseFunc(parentId, start, true);
-          return true;
-        }
-        if (this.peek(1).value === 'for') {
-          this.parseFor(parentId, start);
-          return true;
-        }
-        if (this.peek(1).value === 'with') {
-          this.parseWith(parentId, start);
-          return true;
-        }
-        this.skipLine();
-        return true;
-      case 'else':
-      case 'elif':
-      case 'except':
-      case 'finally':
-        // handled by their parent; skip stray
-        this.skipLine();
-        return true;
-      case 'pass':
-      case 'break':
-      case 'continue':
-      case 'assert':
-      case 'del':
-      case 'global':
-      case 'nonlocal':
-        this.skipLine();
-        return true;
-      default:
-        // assignment or expression statement
-        if (tok.type === 'name' || tok.type === 'op' || tok.type === 'string' || tok.type === 'number') {
-          this.parseExprOrAssign(parentId, start);
-          return true;
-        }
-        this.skipLine();
-        return true;
-    }
-  }
-
-  private parseHeader(parentId: string): { bodyParent: string } {
-    // After the keyword + header, an indent begins the suite.
-    return { bodyParent: parentId };
-  }
-
-  private consumeUntilBlock(): void {
-    // consume tokens until newline, then expect indent for suite
-    while (this.peek().type !== 'nl' && this.peek().type !== 'eof' && this.peek().type !== 'indent') {
-      this.next();
-    }
-    while (this.peek().type === 'nl') this.next();
-  }
-
-  private parseFunc(parentId: string, start: Cursor, isAsync = false): void {
-    this.next(); // def / async
-    if (isAsync) {
-      if (this.peek().value === 'def') this.next();
-    }
-    const nameTok = this.peek();
-    const name = nameTok.type === 'name' ? nameTok.value : '(anon)';
-    if (nameTok.type === 'name') this.next();
-    // skip params until ':'
-    let endTok = nameTok;
-    while (this.peek().value !== ':' && this.peek().type !== 'nl' && this.peek().type !== 'eof') {
-      endTok = this.next();
-    }
-    const range = this.range(start, endTok);
-    const funcId = this.newId('func');
-    this.addSymbol({
-      id: funcId, kind: 'function', name, range, parentId,
-      params: this.collectParams(),
-      metadata: { async: isAsync },
-    });
-    this.addEdge(parentId, funcId, 'contains');
-    this.consumeUntilBlock();
-    if (this.peek().type === 'indent') {
-      this.next();
-      this.scopeStack.push(funcId);
-      this.parseSuiteBody(1, funcId);
-      this.scopeStack.pop();
-    }
-  }
-
-  private collectParams(): string[] {
-    const params: string[] = [];
-    // we already skipped past ':' in header; params not captured precisely, approximate via token replay is hard.
-    return params;
-  }
-
-  private parseClass(parentId: string, start: Cursor): void {
-    this.next(); // class
-    const nameTok = this.peek();
-    const name = nameTok.type === 'name' ? nameTok.value : '(anon)';
-    if (nameTok.type === 'name') this.next();
-    let endTok = nameTok;
-    while (this.peek().value !== ':' && this.peek().type !== 'nl' && this.peek().type !== 'eof') {
-      endTok = this.next();
-    }
-    const range = this.range(start, endTok);
-    const clsId = this.newId('cls');
-    this.addSymbol({
-      id: clsId, kind: 'class', name, range, parentId,
-      params: [], metadata: {},
-    });
-    this.addEdge(parentId, clsId, 'contains');
-    this.consumeUntilBlock();
-    if (this.peek().type === 'indent') {
-      this.next();
-      this.scopeStack.push(clsId);
-      this.parseClassBody(clsId);
-      this.scopeStack.pop();
-    }
-  }
-
-  private parseClassBody(clsId: string): void {
-    while (!this.atEnd() && this.peek().type !== 'dedent') {
-      if (this.peek().type === 'indent') {
-        this.next();
-        continue;
-      }
-      const tok = this.peek();
-      if (tok.type === 'keyword' && tok.value === 'def') {
-        this.parseMethod(clsId, { offset: tok.offset, line: tok.line, col: tok.col });
-      } else {
-        this.parseStatement(clsId);
-      }
-      while (this.peek().type === 'dedent') {
-        this.next();
-        return;
-      }
-    }
-    if (this.peek().type === 'dedent') this.next();
-  }
-
-  private parseMethod(clsId: string, start: Cursor): void {
-    this.next(); // def
-    const nameTok = this.peek();
-    const name = nameTok.type === 'name' ? nameTok.value : '(anon)';
-    if (nameTok.type === 'name') this.next();
-    let endTok = nameTok;
-    while (this.peek().value !== ':' && this.peek().type !== 'nl' && this.peek().type !== 'eof') {
-      endTok = this.next();
-    }
-    const range = this.range(start, endTok);
-    const mId = this.newId('method');
-    this.addSymbol({
-      id: mId, kind: 'method', name, range, parentId: clsId,
-      params: [], metadata: {},
-    });
-    this.addEdge(clsId, mId, 'contains');
-    this.consumeUntilBlock();
-    if (this.peek().type === 'indent') {
-      this.next();
-      this.scopeStack.push(mId);
-      this.parseSuiteBody(1, mId);
-      this.scopeStack.pop();
-    }
-  }
-
-  private parseImport(parentId: string, start: Cursor): void {
-    this.next(); // import
-    const names: string[] = [];
-    while (this.peek().type !== 'nl' && this.peek().type !== 'eof') {
-      const t = this.next();
-      if (t.type === 'name' || t.type === 'op') names.push(t.value);
-    }
-    const full = names.join('').replace(/,/g, ', ').trim();
-    const symId = this.newId('imp');
-    this.addSymbol({
-      id: symId, kind: 'import', name: full, range: this.range(start, this.peek()),
-      parentId, importTarget: full, isExternal: true, metadata: {},
-    });
-    this.addEdge(parentId, symId, 'contains');
-    this.addEdge(symId, symId, 'imports', full);
-  }
-
-  private parseFromImport(parentId: string, start: Cursor): void {
-    this.next(); // from
-    const parts: string[] = [];
-    while (this.peek().type !== 'nl' && this.peek().type !== 'eof' && this.peek().value !== 'import') {
-      const t = this.next();
-      parts.push(t.value);
-    }
-    if (this.peek().value === 'import') this.next();
-    const names: string[] = [];
-    while (this.peek().type !== 'nl' && this.peek().type !== 'eof') {
-      const t = this.next();
-      if (t.type === 'name') names.push(t.value);
-    }
-    const module = parts.join('').replace(/\./g, '.').trim();
-    const symId = this.newId('imp');
-    this.addSymbol({
-      id: symId, kind: 'import', name: `from ${module} import ${names.join(', ')}`,
-      range: this.range(start, this.peek()),
-      parentId, importTarget: module, isExternal: !module.startsWith('.'), metadata: { names },
-    });
-    this.addEdge(parentId, symId, 'contains');
-    this.addEdge(symId, symId, 'imports', module);
-  }
-
-  private parseIf(parentId: string, start: Cursor): void {
-    this.next(); // if
-    const condTok = this.peek();
-    let endTok = condTok;
-    while (this.peek().value !== ':' && this.peek().type !== 'nl' && this.peek().type !== 'eof') {
-      endTok = this.next();
-    }
-    const condText = this.src.slice(condTok.offset, endTok.offset).trim();
-    const range = this.range(start, endTok);
-    const condId = this.newId('cond');
-    const condInfo: ConditionInfo = {
-      conditionKind: 'if', test: condText,
-      trueRange: range, falseRange: range,
-    };
-    this.addSymbol({
-      id: condId, kind: 'condition', name: `if ${condText.slice(0, 40)}`,
-      range, parentId, condition: condInfo, metadata: {},
-    });
-    this.addEdge(parentId, condId, 'contains');
-    this.consumeUntilBlock();
-    if (this.peek().type === 'indent') {
-      this.next();
-      this.parseSuiteBody(1, condId);
-    }
-    // handle elif / else chains
-    this.parseElifElse(condId);
-  }
-
-  private parseElifElse(prevId: string): void {
-    // look for elif/else at the current indent level (they appear after dedent)
-    while (this.peek().type === 'nl') this.next();
-    while (this.peek().type === 'keyword' && (this.peek().value === 'elif' || this.peek().value === 'else')) {
-      const tok = this.peek();
-      const start = { offset: tok.offset, line: tok.line, col: tok.col };
-      if (tok.value === 'elif') {
-        this.next();
-        let endTok = tok;
-        while (this.peek().value !== ':' && this.peek().type !== 'nl' && this.peek().type !== 'eof') {
-          endTok = this.next();
-        }
-        const condText = this.src.slice(tok.offset, endTok.offset).replace('elif', '').trim();
-        const condInfo: ConditionInfo = { conditionKind: 'else-if', test: condText, trueRange: this.range(start, endTok), falseRange: this.range(start, endTok) };
-        const id = this.newId('cond');
-        this.addSymbol({
-          id, kind: 'condition', name: `elif ${condText.slice(0, 40)}`,
-          range: this.range(start, endTok), parentId: prevId, condition: condInfo, metadata: {},
-        });
-        this.addEdge(prevId, id, 'contains');
-        this.consumeUntilBlock();
-        if (this.peek().type === 'indent') {
-          this.next();
-          this.parseSuiteBody(1, id);
-        }
-        prevId = id;
-      } else {
-        this.next(); // else
-        // skip to ':'
-        let endTok = tok;
-        while (this.peek().value !== ':' && this.peek().type !== 'nl' && this.peek().type !== 'eof') {
-          endTok = this.next();
-        }
-        const id = this.newId('cond');
-        this.addSymbol({
-          id, kind: 'condition', name: 'else',
-          range: this.range(start, endTok), parentId: prevId,
-          condition: { conditionKind: 'else-if', test: '', trueRange: this.range(start, endTok), falseRange: this.range(start, endTok) },
-          metadata: {},
-        });
-        this.addEdge(prevId, id, 'contains');
-        this.consumeUntilBlock();
-        if (this.peek().type === 'indent') {
-          this.next();
-          this.parseSuiteBody(1, id);
-        }
-        prevId = id;
-      }
-      while (this.peek().type === 'nl') this.next();
-    }
-  }
-
-  private parseFor(parentId: string, start: Cursor): void {
-    this.next(); // for
-    const t0 = this.peek();
-    let endTok = t0;
-    while (this.peek().value !== ':' && this.peek().type !== 'nl' && this.peek().type !== 'eof') {
-      endTok = this.next();
-    }
-    const header = this.src.slice(t0.offset, endTok.offset).trim();
-    const iterableMatch = header.match(/\bin\b\s+(.+)$/);
-    const iterable = iterableMatch ? iterableMatch[1].trim() : header;
-    const loopInfo: LoopInfo = {
-      loopKind: 'for', condition: header, iterable,
-      bodyRange: this.range(start, endTok),
-    };
-    const range = this.range(start, endTok);
-    const id = this.newId('loop');
-    this.addSymbol({
-      id, kind: 'loop', name: `for ${header.slice(0, 40)}`, range, parentId,
-      loop: loopInfo, metadata: {},
-    });
-    this.addEdge(parentId, id, 'contains');
-    this.consumeUntilBlock();
-    if (this.peek().type === 'indent') {
-      this.next();
-      this.parseSuiteBody(1, id);
-    }
-  }
-
-  private parseWhile(parentId: string, start: Cursor): void {
-    this.next(); // while
-    const t0 = this.peek();
-    let endTok = t0;
-    while (this.peek().value !== ':' && this.peek().type !== 'nl' && this.peek().type !== 'eof') {
-      endTok = this.next();
-    }
-    const cond = this.src.slice(t0.offset, endTok.offset).trim();
-    const range = this.range(start, endTok);
-    const id = this.newId('loop');
-    this.addSymbol({
-      id, kind: 'loop', name: `while ${cond.slice(0, 40)}`, range, parentId,
-      loop: { loopKind: 'while', condition: cond, bodyRange: range }, metadata: {},
-    });
-    this.addEdge(parentId, id, 'contains');
-    this.consumeUntilBlock();
-    if (this.peek().type === 'indent') {
-      this.next();
-      this.parseSuiteBody(1, id);
-    }
-  }
-
-  private parseTry(parentId: string, start: Cursor): void {
-    this.next(); // try
-    let endTok = this.peek();
-    while (this.peek().value !== ':' && this.peek().type !== 'nl' && this.peek().type !== 'eof') {
-      endTok = this.next();
-    }
-    const range = this.range(start, endTok);
-    const id = this.newId('try');
-    this.addSymbol({ id, kind: 'try', name: 'try', range, parentId, metadata: {} });
-    this.addEdge(parentId, id, 'contains');
-    this.consumeUntilBlock();
-    if (this.peek().type === 'indent') {
-      this.next();
-      this.parseSuiteBody(1, id);
-    }
-    // except/finally
-    while (this.peek().type === 'nl') this.next();
-    while (this.peek().type === 'keyword' && (this.peek().value === 'except' || this.peek().value === 'finally')) {
-      const tok = this.peek();
-      const s = { offset: tok.offset, line: tok.line, col: tok.col };
-      this.next();
-      let e = tok;
-      while (this.peek().value !== ':' && this.peek().type !== 'nl' && this.peek().type !== 'eof') {
-        e = this.next();
-      }
-      const label = tok.value === 'except' ? 'except' : 'finally';
-      const cid = this.newId('catch');
-      this.addSymbol({
-        id: cid, kind: 'try', name: label, range: this.range(s, e), parentId: id,
-        metadata: { variant: label },
-      });
-      this.addEdge(id, cid, 'contains');
-      this.consumeUntilBlock();
-      if (this.peek().type === 'indent') {
-        this.next();
-        this.parseSuiteBody(1, cid);
-      }
-      while (this.peek().type === 'nl') this.next();
-    }
-  }
-
-  private parseWith(parentId: string, start: Cursor): void {
-    this.next(); // with
-    let endTok = this.peek();
-    while (this.peek().value !== ':' && this.peek().type !== 'nl' && this.peek().type !== 'eof') {
-      endTok = this.next();
-    }
-    const range = this.range(start, endTok);
-    const id = this.newId('try');
-    this.addSymbol({ id, kind: 'try', name: 'with', range, parentId, metadata: { variant: 'with' } });
-    this.addEdge(parentId, id, 'contains');
-    this.consumeUntilBlock();
-    if (this.peek().type === 'indent') {
-      this.next();
-      this.parseSuiteBody(1, id);
-    }
-  }
-
-  private parseReturn(parentId: string, start: Cursor): void {
-    this.next(); // return
-    const t0 = this.peek();
-    let endTok = t0;
-    while (this.peek().type !== 'nl' && this.peek().type !== 'eof') {
-      endTok = this.next();
-    }
-    const expr = this.src.slice(t0.offset, endTok.offset).trim();
-    const range = this.range(start, endTok);
-    const id = this.newId('ret');
-    this.addSymbol({
-      id, kind: 'return', name: `return ${expr.slice(0, 40)}`, range, parentId,
-      metadata: { expression: expr },
-    });
-    this.addEdge(parentId, id, 'contains');
-  }
-
-  private parseRaise(parentId: string, start: Cursor): void {
-    this.next(); // raise
-    const t0 = this.peek();
-    let endTok = t0;
-    while (this.peek().type !== 'nl' && this.peek().type !== 'eof') {
-      endTok = this.next();
-    }
-    const expr = this.src.slice(t0.offset, endTok.offset).trim();
-    const range = this.range(start, endTok);
-    const id = this.newId('throw');
-    this.addSymbol({
-      id, kind: 'throw', name: `raise ${expr.slice(0, 40)}`, range, parentId,
-      metadata: { expression: expr },
-    });
-    this.addEdge(parentId, id, 'contains');
-  }
-
-  private parseExprOrAssign(parentId: string, start: Cursor): void {
-    // detect assignment: name (= | += | -= ...)
-    let endTok = start as unknown as Tok;
+  /** First token in [from, to) outside brackets that satisfies `test`, or -1. */
+  private find(from: number, to: number, test: (t: Tok) => boolean): number {
     let depth = 0;
-    let isAssign = false;
-    let assignOp = '=';
-    while (this.peek().type !== 'nl' && this.peek().type !== 'eof') {
-      const t = this.next();
-      endTok = t;
-      if (t.type === 'op' && (t.value === '(' || t.value === '[' || t.value === '{')) depth++;
-      else if (t.type === 'op' && (t.value === ')' || t.value === ']' || t.value === '}')) depth--;
-      if (depth === 0 && t.type === 'op' && ['=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', ':=', '**=', '//='].includes(t.value)) {
-        isAssign = true;
-        assignOp = t.value;
-        break;
-      }
+    for (let i = from; i < to; i++) {
+      const t = this.toks[i];
+      if (t.type === 'op' && ')]}'.includes(t.value)) depth--;
+      if (depth === 0 && t.type !== 'string' && test(t)) return i;
+      if (t.type === 'op' && '([{'.includes(t.value)) depth++;
     }
-    if (isAssign) {
-      const lhs = this.src.slice(start.offset, endTok.offset).trim();
-      const lhsName = lhs.split(/[.\[]/)[0].trim();
-      const id = this.newId('var');
-      this.addSymbol({
-        id, kind: 'variable', name: lhsName || '(expr)', range: this.range(start, this.peek()),
-        parentId, metadata: { op: assignOp },
-      });
-      this.addEdge(parentId, id, 'contains');
-      // capture RHS references
-      while (this.peek().type !== 'nl' && this.peek().type !== 'eof') {
-        const t = this.next();
-        endTok = t;
-        if (t.type === 'name') this.addEdge(id, id, 'data-flow', t.value);
-      }
-    } else {
-      const range = this.range(start, endTok);
-      // expression statement — capture call names for call graph
-      const txt = this.src.slice(start.offset, endTok.offset).trim();
-      const callMatch = txt.match(/([A-Za-z_][\w.]*)\s*\(/);
-      if (callMatch) {
-        const id = this.newId('call');
-        this.addSymbol({
-          id, kind: 'expression', name: `${callMatch[1]}(...)`, range, parentId,
-          metadata: { callee: callMatch[1] },
-        });
-        this.addEdge(parentId, id, 'contains');
-      }
-    }
-    // consume rest of line
-    while (this.peek().type !== 'nl' && this.peek().type !== 'eof') this.next();
+    return -1;
   }
-}
 
-/* ----------------------------- helpers ----------------------------- */
+  /** The `:` that ends a compound statement's header (not a lambda's). */
+  private headerEnd(from: number, to: number): number {
+    let lambdas = 0;
+    const at = this.find(from, to, (t) => {
+      if (t.value === 'lambda') lambdas++;
+      return t.value === ':' && lambdas-- <= 0;
+    });
+    return at < 0 ? to : at;
+  }
 
-function fullRange(src: string, lineStarts: number[]): SourceRange {
-  return { start: 0, end: src.length, lineStart: 1, lineEnd: lineStarts.length, columnStart: 1, columnEnd: 1 };
+  private split(from: number, to: number): [number, number][] {
+    const out: [number, number][] = [];
+    let s = from;
+    for (let c = this.find(s, to, (t) => t.value === ','); c >= 0; c = this.find(s, to, (t) => t.value === ',')) {
+      out.push([s, c]);
+      s = c + 1;
+    }
+    if (s < to) out.push([s, to]);
+    return out;
+  }
+
+  /** Index of the first line after `i` that is not nested inside it. */
+  private blockEnd(i: number, end: number): number {
+    let k = i + 1;
+    while (k < end && this.lines[k].indent > this.lines[i].indent) k++;
+    return k;
+  }
+
+  /** Token range covering lines [from, to). */
+  private lineSpan(from: number, to: number): SourceRange {
+    return this.span(this.lines[from].from, this.lines[to - 1].to);
+  }
+
+  /* ---------- blocks ---------- */
+
+  private parseLines(from: number, end: number, parentId: string, inClass: boolean): void {
+    let i = from;
+    while (i < end) i = Math.max(i + 1, this.parseLine(i, end, parentId, inClass));
+  }
+
+  /**
+   * Parse the suite of the compound statement on line `i` whose header ends at token
+   * `colon`: either the indented lines below it, or the rest of the line (`if x: return`).
+   */
+  private parseSuite(i: number, end: number, colon: number, parentId: string, inClass = false): SourceRange {
+    const line = this.lines[i];
+    const next = this.blockEnd(i, end);
+    if (colon + 1 < line.to) this.parseSimple(colon + 1, line.to, parentId);
+    if (next > i + 1) this.parseLines(i + 1, next, parentId, inClass);
+    return this.span(colon + 1 < line.to || next > i + 1 ? Math.min(colon + 1, this.toks.length - 1) : line.from, this.lines[next - 1].to);
+  }
+
+  /** Parse one statement; returns the index of the line that follows it. */
+  private parseLine(i: number, end: number, parentId: string, inClass: boolean): number {
+    const line = this.lines[i];
+    const next = this.blockEnd(i, end);
+    const start = line.from;
+    let at = start;
+    const isAsync = this.is(at, line.to, 'async');
+    if (isAsync) at++;
+    const word = this.toks[at]?.type === 'string' ? '' : this.toks[at]?.value;
+    const colon = this.headerEnd(at + 1, line.to);
+    const range = this.lineSpan(i, next);
+
+    switch (word) {
+      case 'def': {
+        const name = this.toks[at + 1]?.value ?? '(anon)';
+        const close = this.find(at + 3, line.to, (t) => t.value === ')');
+        const sym = this.emit(inClass ? 'method' : 'func', inClass ? 'method' : 'function', name, range, parentId, {
+          params: this.is(at + 2, line.to, '(') ? this.params(at + 3, close < 0 ? line.to : close) : [],
+          metadata: { async: isAsync },
+        });
+        this.parseSuite(i, end, colon, sym.id);
+        return next;
+      }
+      case 'class': {
+        const name = this.toks[at + 1]?.value ?? '(anon)';
+        const sym = this.emit('cls', 'class', name, range, parentId, { params: [] });
+        if (this.is(at + 2, line.to, '(')) {
+          for (const [a, b] of this.split(at + 3, Math.max(at + 3, colon - 1))) {
+            if (this.is(a + 1, b, '=')) continue; // metaclass=…
+            const base = this.text(a, b).replace(/\[[\s\S]*$/, '').split('.').pop()!.trim();
+            if (base && base !== 'object') this.addEdge(sym.id, sym.id, 'inherits', base);
+          }
+        }
+        this.parseSuite(i, end, colon, sym.id, true);
+        return next;
+      }
+      case 'if':
+        return this.parseIf(i, end, parentId, 'if');
+      case 'for': {
+        const inAt = this.find(at + 1, colon, (t) => t.value === 'in');
+        const header = this.text(at + 1, colon);
+        const iterable = inAt < 0 ? header : this.text(inAt + 1, colon);
+        this.parseLoop(i, end, parentId, `for ${clip(header)}`, { loopKind: 'for-of', condition: header, iterable }, at + 1, colon);
+        return this.parseElse(i, next, end, parentId);
+      }
+      case 'while': {
+        const condition = this.text(at + 1, colon);
+        this.parseLoop(i, end, parentId, `while ${clip(condition)}`, { loopKind: 'while', condition }, at + 1, colon);
+        return this.parseElse(i, next, end, parentId);
+      }
+      case 'try': {
+        const sym = this.emit('try', 'try', 'try', range, parentId);
+        this.parseSuite(i, end, colon, sym.id);
+        let k = next;
+        while (k < end && this.lines[k].indent === line.indent && ['except', 'finally', 'else'].includes(this.toks[this.lines[k].from].value)) {
+          const l = this.lines[k];
+          const variant = this.toks[l.from].value;
+          const after = this.blockEnd(k, end);
+          const c = this.headerEnd(l.from + 1, l.to);
+          const handler = this.emit('catch', 'try', clip(this.text(l.from, c)), this.lineSpan(k, after), sym.id, { metadata: { variant } });
+          this.parseSuite(k, end, c, handler.id);
+          k = after;
+        }
+        sym.range = this.lineSpan(i, k);
+        return k;
+      }
+      case 'with': {
+        const sym = this.emit('try', 'try', `with ${clip(this.text(at + 1, colon))}`, range, parentId, { metadata: { variant: 'with' } });
+        this.calls(at + 1, colon, sym.id);
+        this.parseSuite(i, end, colon, sym.id);
+        return next;
+      }
+      case 'match':
+        if (colon === line.to - 1 && next > i + 1 && this.is(this.lines[i + 1].from, this.lines[i + 1].to, 'case')) {
+          const test = this.text(at + 1, colon);
+          const sym = this.emit('switch', 'condition', `match ${clip(test)}`, range, parentId, { condition: { conditionKind: 'switch-case', test } });
+          this.calls(at + 1, colon, parentId, sym.range.start - 0.5);
+          for (let k = i + 1; k < next; k = this.blockEnd(k, next)) {
+            const l = this.lines[k];
+            const c = this.headerEnd(l.from + 1, l.to);
+            const pattern = this.text(l.from + 1, c);
+            const info: ConditionInfo = { conditionKind: 'switch-case', test: pattern };
+            const arm = this.emit('case', 'condition', `case ${clip(pattern)}`, this.lineSpan(k, this.blockEnd(k, next)), sym.id, { condition: info });
+            info.trueRange = this.parseSuite(k, next, c, arm.id);
+          }
+          return next;
+        }
+        break;
+    }
+    this.parseSimple(start, line.to, parentId);
+    // An unexpected indent below a simple statement still holds code worth showing.
+    if (next > i + 1) this.parseLines(i + 1, next, parentId, inClass);
+    return next;
+  }
+
+  private parseLoop(i: number, end: number, parentId: string, name: string, loop: Omit<LoopInfo, 'bodyRange'>, from: number, colon: number): void {
+    const range = this.lineSpan(i, this.blockEnd(i, end));
+    const info: LoopInfo = { ...loop, bodyRange: range };
+    const sym = this.emit('loop', 'loop', name, range, parentId, { loop: info });
+    this.calls(from, colon, parentId, range.start - 0.5);
+    info.bodyRange = this.parseSuite(i, end, colon, sym.id);
+  }
+
+  /** `for … else:` / `while … else:` runs after the loop, so it belongs to the parent. */
+  private parseElse(i: number, next: number, end: number, parentId: string): number {
+    if (next >= end || this.lines[next].indent !== this.lines[i].indent || !this.is(this.lines[next].from, this.lines[next].to, 'else')) return next;
+    this.parseSuite(next, end, this.headerEnd(this.lines[next].from + 1, this.lines[next].to), parentId);
+    return this.blockEnd(next, end);
+  }
+
+  /** `if` / `elif` / `else`: each link of the chain nests under the one before it. */
+  private parseIf(i: number, end: number, parentId: string, word: 'if' | 'elif' | 'else'): number {
+    const line = this.lines[i];
+    const colon = this.headerEnd(line.from + 1, line.to);
+    const test = this.text(line.from + 1, colon);
+    const range = this.lineSpan(i, this.blockEnd(i, end));
+    const info: ConditionInfo = { conditionKind: word === 'if' ? 'if' : 'else-if', test, trueRange: range, falseRange: range };
+    const sym = this.emit('cond', 'condition', word === 'else' ? 'else' : `${word} ${clip(test)}`, range, parentId, { condition: info });
+    this.calls(line.from + 1, colon, parentId, range.start - 0.5);
+    info.trueRange = this.parseSuite(i, end, colon, sym.id);
+
+    let next = this.blockEnd(i, end);
+    if (word !== 'else' && next < end && this.lines[next].indent === line.indent) {
+      const link = this.toks[this.lines[next].from];
+      if (link.type === 'keyword' && (link.value === 'elif' || link.value === 'else')) {
+        const at = next;
+        next = this.parseIf(next, end, sym.id, link.value);
+        info.falseRange = this.lineSpan(at, next);
+        sym.range = this.lineSpan(i, next);
+      }
+    }
+    return next;
+  }
+
+  /* ---------- simple statements ---------- */
+
+  /** Parse `;`-separated simple statements in tokens [from, to). */
+  private parseSimple(from: number, to: number, parentId: string): void {
+    const semi = this.find(from, to, (t) => t.value === ';');
+    if (semi >= 0) {
+      if (semi > from) this.parseSimple(from, semi, parentId);
+      if (semi + 1 < to) this.parseSimple(semi + 1, to, parentId);
+      return;
+    }
+    const range = this.span(from, to);
+    switch (this.toks[from].type === 'string' ? '' : this.toks[from].value) {
+      case 'return':
+      case 'raise': {
+        const word = this.toks[from].value;
+        const expression = this.text(from + 1, to);
+        const sym = this.emit(word === 'return' ? 'ret' : 'throw', word === 'return' ? 'return' : 'throw',
+          `${word} ${clip(expression)}`.trim(), range, parentId, { metadata: { expression } });
+        this.calls(from + 1, to, sym.id);
+        return;
+      }
+      case 'import':
+        for (const [a, b] of this.split(from + 1, to)) {
+          const as = this.find(a, b, (t) => t.value === 'as');
+          this.addImport(this.text(a, as < 0 ? b : as), this.text(a, as < 0 ? b : as), range, parentId, []);
+        }
+        return;
+      case 'from': {
+        const at = this.find(from + 1, to, (t) => t.value === 'import');
+        if (at < 0) return;
+        const module = this.text(from + 1, at).replace(/\s+/g, '');
+        const names = this.split(this.is(at + 1, to, '(') ? at + 2 : at + 1, this.is(at + 1, to, '(') ? to - 1 : to)
+          .map(([a]) => this.toks[a].value);
+        this.addImport(`from ${module} import ${names.join(', ')}`, module, range, parentId, names);
+        return;
+      }
+      case '@': // decorator: applies to the definition below, not a step of its own
+      case 'pass': case 'break': case 'continue': case 'global': case 'nonlocal':
+        return;
+    }
+
+    const eq = this.find(from, to, (t) => t.type === 'op' && ASSIGN_OPS.has(t.value));
+    if (eq > from) {
+      const op = this.toks[eq].value;
+      const annotation = this.find(from, eq, (t) => t.value === ':');
+      // `a = b = value`: every target shares the last right-hand side.
+      let rhs = eq + 1;
+      const targets: [number, number][] = [[from, annotation > 0 ? annotation : eq]];
+      for (let e = this.find(rhs, to, (t) => t.value === '='); e >= 0; e = this.find(rhs, to, (t) => t.value === '=')) {
+        targets.push([rhs, e]);
+        rhs = e + 1;
+      }
+      const value = this.text(rhs, to);
+      for (const [a, b] of targets.flatMap(([x, y]) => this.split(x, y))) {
+        const name = this.text(a, b).replace(/^[*(\[]+|[)]+$/g, '').trim();
+        if (name && name !== '_') this.emit('var', 'variable', clip(name), range, parentId, { metadata: { op, value } });
+      }
+      this.calls(rhs, to, parentId);
+      return;
+    }
+    this.calls(from, to, parentId);
+  }
+
+  private addImport(name: string, target: string, range: SourceRange, parentId: string, names: string[]): void {
+    const sym = this.emit('imp', 'import', name, range, parentId, { importTarget: target, isExternal: !target.startsWith('.'), metadata: { names } });
+    this.addEdge(sym.id, sym.id, 'imports', target);
+  }
+
+  private params(from: number, to: number): string[] {
+    const out: string[] = [];
+    for (const [a, b] of this.split(from, to)) {
+      let i = a;
+      while (i < b && this.toks[i].type === 'op') i++; // *args, **kwargs, bare `*` and `/`
+      if (i < b) out.push(this.text(a, i + 1));
+    }
+    return out;
+  }
+
+  /**
+   * Record every call in tokens [from, to). `order` places header calls (an `if` test)
+   * before the statement they belong to.
+   */
+  private calls(from: number, to: number, parentId: string, order?: number): void {
+    for (let i = from; i + 1 < to; i++) {
+      if (this.toks[i].type !== 'name' || !this.is(i + 1, to, '(')) continue;
+      let s = i;
+      while (s - 2 >= from && this.is(s - 1, to, '.') && this.toks[s - 2].type === 'name') s -= 2;
+      const chained = s > from && this.is(s - 1, to, '.');
+      const callee = (chained ? '?.' : '') + this.text(s, i + 1).replace(/\s+/g, '');
+      const close = this.find(i + 2, to, (t) => t.value === ')');
+      const sym = this.emit('call', 'expression', `${callee}(...)`, this.span(s, close < 0 ? to : close + 1), parentId, {
+        metadata: { callee, ...(order !== undefined ? { order } : {}) },
+      });
+      if (this.is(s - 1, to, 'await') && s > from) this.addEdge(parentId, sym.id, 'await', callee);
+    }
+  }
 }
 
 export const pyParser: SourceParser = {
   language: 'python',
   parse(source: string, filePath: string): ParserResult {
-    const p = new PyParser();
-    return p.parse(source, filePath);
+    return new PyParser().parse(source, filePath);
   },
 };

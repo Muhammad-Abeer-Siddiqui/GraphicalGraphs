@@ -58,7 +58,7 @@ test.describe('Landing Page', () => {
   test('should have GitHub source link', async ({ page }) => {
     const githubLink = page.locator('a', { hasText: 'Source' });
     await expect(githubLink).toBeVisible();
-    await expect(githubLink).toHaveAttribute('href', 'https://github.com');
+    await expect(githubLink).toHaveAttribute('href', /^https:\/\/github\.com\/.+\/GraphicalGraphs$/);
   });
 
   test('should display footer', async ({ page }) => {

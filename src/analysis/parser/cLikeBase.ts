@@ -2,57 +2,66 @@
  * Shared C-like base parser (C, C++, Java, C#, Go, Rust).
  *
  * These six languages share a brace/semicolon/identifier skeleton, so a single
- * scanner handles the common mechanics: declaration/class/function detection via
- * brace-balanced blocks, control-flow, calls, assignments, and pointers/borrows.
- * Each language supplies its keyword spelling through `CLikeConfig` and may add a
- * `visitSpecial` hook for idioms that have no common form (Go `go`/`chan`, Rust
- * `borrow`/`impl`, C# `Task.Run`, etc.).
+ * scanner handles the common mechanics: declarations, functions, classes, control
+ * flow, assignments and calls. Each language supplies its keyword spelling through
+ * `CLikeConfig` and may override hooks for idioms that have no common form (Go
+ * `go`/receivers, Rust `let`/`impl`, C# `delegate`, …).
+ *
+ * How it stays robust:
+ *  - Bracket pairs are matched once up front (`match`), so any construct can be
+ *    skipped in O(1).
+ *  - Every nested region is parsed under a token `limit`. A child can never read past
+ *    its own closing brace, so the cursor only ever moves forward and parsing always
+ *    terminates, whatever the input looks like.
  *
  * Like every parser here, this NEVER throws on malformed input — it skips what it
  * cannot classify and keeps going (partial graph + diagnostics is the contract).
  */
 
 import type { SourceParser, ParserResult, RawSymbol, RawEdge } from './types';
-import type { ConditionInfo, LoopInfo, SourceRange, EdgeKind, Confidence } from '@/types/ir';
+import type { ConditionInfo, LoopInfo, SourceRange, EdgeKind, Confidence, SymbolKind } from '@/types/ir';
 import type { LanguageId } from '@/types/ir';
-import { buildLineMap, offsetToLine, offsetToColumn } from '@/utils/source';
-import { tokenizeCLike, matchingBraceOffset, sliceText, type Tok, type Cursor } from './tokens';
+import { buildLineMap } from '@/utils/source';
+import { tokenizeCLike, type Tok, type Cursor } from './tokens';
+
+export type ScopeKind = 'file' | 'class' | 'function' | 'block' | 'namespace';
 
 export interface CLikeConfig {
   language: LanguageId;
   preprocessor?: boolean;
+  /** `'a` is a lifetime, not an unterminated char literal (Rust). */
+  lifetimes?: boolean;
   extraOps?: string[];
   /** File-level scope keyword that denotes a module/package (e.g. 'package', 'mod'). */
   moduleKeyword?: string;
-  /** 'class' */
   classKeyword: string;
-  /** 'struct' (may equal classKeyword for some langs; used for title text) */
   structKeyword: string;
-  /** 'interface' */
+  /** Further keywords that declare a class-like type ('union', 'record'). */
+  extraClassKeywords?: string[];
   interfaceKeyword?: string;
-  /** 'enum' */
   enumKeyword: string;
   /** 'type' alias / typedef keyword (Go 'type', Rust 'type', C 'typedef'). */
   typeKeyword?: string;
-  /** 'namespace' */
   namespaceKeyword?: string;
   /** import/include keyword ('import', 'using', '#include'). */
   importKeyword?: string;
-  /** 'extends' (Java). */
   extendsKeyword?: string;
-  /** 'implements' (Java). */
   implementsKeyword?: string;
-  /** 'async'. */
   asyncKeyword?: string;
-  /** 'await'. */
   awaitKeyword?: string;
+  /** Keyword that introduces a function (Go 'func', Rust 'fn'). */
+  functionKeyword?: string;
   /** 'go' goroutine spawn (Go). */
   spawnKeyword?: string;
-  /** 'match' (Rust) — switch-like. */
+  /** Switch-like keywords besides `switchKeyword` (Go 'select'). */
+  extraSwitchKeywords?: string[];
+  /** 'match' (Rust) — switch-like with `pattern => arm` bodies. */
   matchKeyword?: string;
   ifKeyword: string;
   elseKeyword: string;
   forKeyword: string;
+  /** 'foreach' (C#). */
+  foreachKeyword?: string;
   whileKeyword: string;
   doKeyword: string;
   switchKeyword: string;
@@ -64,33 +73,54 @@ export interface CLikeConfig {
   deferKeyword?: string;
   /** How statements end. 'semicolon' (default) for C-family; 'newline' for Go. */
   statementTerminator?: 'semicolon' | 'newline';
-  /** Tokens that may begin a type specifier (so we don't misread them as names). */
+  /** Built-in type names (so a type-only parameter is not mistaken for a name). */
   typePrefixes?: string[];
 }
 
-interface PendingCall {
-  callee: string;
-  range: SourceRange;
-  await: boolean;
-}
+const OPENERS: Record<string, string> = { '(': ')', '[': ']', '{': '}' };
+
+const ASSIGN_OPS = new Set(['=', ':=', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>=']);
+
+/** Words that can precede `(` without being a call, or start a non-declaration. */
+const NON_CALL_WORDS = new Set([
+  'if', 'else', 'for', 'foreach', 'while', 'do', 'switch', 'match', 'case', 'default', 'return',
+  'throw', 'try', 'catch', 'finally', 'sizeof', 'alignof', 'typeof', 'nameof', 'decltype', 'noexcept',
+  'func', 'fn', 'in', 'as', 'is', 'and', 'or', 'not', 'new', 'await', 'using', 'lock', 'fixed',
+  'synchronized', 'select', 'range', 'where', 'when', 'let', 'var', 'const', 'mut', 'move', 'loop',
+  'unsafe', 'chan', 'map', 'struct', 'interface', 'static_assert', 'break', 'continue', 'goto',
+]);
+
+/** Statement-leading words that rule out a declaration (`return x`, `delete p`, …). */
+const NON_DECL_WORDS = new Set([
+  'return', 'throw', 'new', 'await', 'delete', 'yield', 'break', 'continue', 'goto', 'case', 'go',
+  'defer', 'else', 'co_await', 'co_return', 'co_yield', 'fallthrough', 'assert', 'in', 'is', 'as',
+]);
+
+const NAME_LIMIT = 40;
+const clip = (s: string, n = NAME_LIMIT): string => {
+  const flat = s.replace(/\s+/g, ' ').trim();
+  return flat.length > n ? `${flat.slice(0, n - 1)}…` : flat;
+};
 
 export class CLikeParser {
   protected cfg: CLikeConfig;
   protected toks: Tok[] = [];
+  /** Index of the partner bracket for every bracket token, -1 otherwise. */
+  protected match: number[] = [];
   protected src = '';
   protected lineStarts: number[] = [];
   protected symbols: RawSymbol[] = [];
   protected edges: RawEdge[] = [];
   protected idc = 0;
-  protected scopeStack: string[] = [];
   protected fileId = '';
-  protected diagnostics: { level: 'error' | 'warning' | 'info'; message: string }[] = [];
-
-  protected addDiag(message: string, level: 'error' | 'warning' | 'info' = 'info'): void {
-    this.diagnostics.push({ level, message });
-  }
-  /** Name -> symbol id, for call resolution by the IR builder (best-effort local index). */
-  protected nameIndex = new Map<string, string>();
+  protected pos = 0;
+  /** Exclusive token index the current region may read up to. */
+  protected limit = 0;
+  protected diagnostics: { level: 'error' | 'warning' | 'info'; message: string; line?: number }[] = [];
+  /** Type name -> symbol id (attaches out-of-class methods to their type). */
+  protected typeIndex = new Map<string, string>();
+  /** Variable name -> latest symbol id (resolves pointer / borrow targets). */
+  protected varIndex = new Map<string, string>();
 
   constructor(cfg: CLikeConfig) {
     this.cfg = cfg;
@@ -99,1117 +129,1064 @@ export class CLikeParser {
   parse(source: string, filePath: string): ParserResult {
     this.src = source;
     this.lineStarts = buildLineMap(source);
-    this.toks = tokenizeCLike(source, { preprocessor: this.cfg.preprocessor, extraOps: this.cfg.extraOps });
+    this.toks = tokenizeCLike(source, {
+      preprocessor: this.cfg.preprocessor,
+      lifetimes: this.cfg.lifetimes,
+      extraOps: this.cfg.extraOps,
+    });
+    // Instances are reused across files, so every piece of state must restart.
+    this.pos = 0;
+    this.limit = this.toks.length - 1; // the trailing eof token
     this.idc = 0;
     this.symbols = [];
     this.edges = [];
     this.diagnostics = [];
-    this.nameIndex = new Map();
-    this.scopeStack = [];
+    this.typeIndex = new Map();
+    this.varIndex = new Map();
+    this.matchBrackets();
 
-    const fileId = this.newId('file');
-    this.fileId = fileId;
-    this.addSymbol({ id: fileId, kind: 'file', name: filePath, range: this.fullRange(), parentId: null, metadata: {} });
-    this.scopeStack.push(fileId);
-
-    this.parseScope(fileId, 'file');
+    this.fileId = this.newId('file');
+    this.symbols.push({ id: this.fileId, kind: 'file', name: filePath, range: this.fullRange(), parentId: null, metadata: {} });
+    this.parseScope(this.fileId, 'file');
+    this.dropPrototypes();
 
     return { symbols: this.symbols, edges: this.edges, diagnostics: this.diagnostics };
   }
 
   /* ----------------------------- primitives ----------------------------- */
 
+  private matchBrackets(): void {
+    this.match = new Array(this.toks.length).fill(-1);
+    const stack: number[] = [];
+    let reported = false;
+    const report = (t: Tok) => {
+      if (reported) return;
+      reported = true;
+      this.diagnostics.push({ level: 'error', message: `Unbalanced '${t.value}' on line ${t.line}. The graph may be incomplete.`, line: t.line });
+    };
+    this.toks.forEach((t, i) => {
+      if (t.type !== 'op') return;
+      if (OPENERS[t.value]) stack.push(i);
+      else if (t.value === ')' || t.value === ']' || t.value === '}') {
+        // Unwind past unclosed inner brackets so one typo stays local.
+        let k = stack.length - 1;
+        while (k >= 0 && OPENERS[this.toks[stack[k]].value] !== t.value) k--;
+        if (k < 0) { report(t); return; }
+        if (k < stack.length - 1) report(this.toks[stack[stack.length - 1]]);
+        this.match[stack[k]] = i;
+        this.match[i] = stack[k];
+        stack.length = k;
+      }
+    });
+    if (stack.length) report(this.toks[stack[stack.length - 1]]);
+  }
+
   protected newId(t: string): string {
     this.idc++;
     return `${t}${this.idc}`;
   }
 
+  protected tok(i: number): Tok {
+    return i >= 0 && i < this.limit ? this.toks[i] : this.toks[this.toks.length - 1];
+  }
+
   protected peek(k = 0): Tok {
-    return this.toks[Math.min(this.pos + k, this.toks.length - 1)];
+    return this.tok(this.pos + k);
   }
-
-  protected get pos(): number {
-    return this._pos;
-  }
-
-  protected set pos(v: number) {
-    this._pos = v;
-  }
-
-  private _pos = 0;
 
   protected atEnd(): boolean {
-    return this.peek().type === 'eof';
+    return this.pos >= this.limit;
+  }
+
+  protected opAt(i: number, v: string): boolean {
+    const t = this.tok(i);
+    return t.type === 'op' && t.value === v;
+  }
+
+  protected isOp(v: string): boolean {
+    return this.opAt(this.pos, v);
+  }
+
+  protected isKw(v?: string): boolean {
+    const t = this.peek();
+    return !!v && t.type === 'name' && t.value === v;
+  }
+
+  /** Token index of the bracket closing `open` (clamped to the current region). */
+  protected closeOf(open: number): number {
+    const m = this.match[open];
+    return m > open && m < this.limit ? m : this.limit;
+  }
+
+  /** Index just past the token at `i`, jumping over a whole bracket group. */
+  protected next(i: number): number {
+    const t = this.tok(i);
+    if (t.type === 'op' && OPENERS[t.value]) return Math.min(this.limit, this.closeOf(i) + 1);
+    return i + 1;
   }
 
   /**
-   * True when the current token ends a statement's line. Used for languages that omit
-   * the `;` terminator (Go): if the next significant token is on a new line, we've
-   * reached the end of this statement.
+   * If the `<` at `i` opens a type-argument list, return the index just past its `>`;
+   * otherwise (it is a comparison) return -1.
    */
-  protected atLineEnd(): boolean {
-    const t = this.peek();
-    if (t.type === 'eof') return true;
-    // Scan ahead for next non-whitespace token (skip comments not in tokens).
-    let nextIdx = this.pos + 1;
-    while (nextIdx < this.toks.length && this.toks[nextIdx].type === 'eof') nextIdx++;
-    if (nextIdx >= this.toks.length) return true;
-    const nextTok = this.toks[nextIdx];
-    return nextTok.line > t.line;
+  protected skipAngles(i: number): number {
+    if (!this.opAt(i, '<')) return -1;
+    let depth = 0;
+    for (let k = i; k < this.limit; k = this.next(k)) {
+      const t = this.toks[k];
+      if (t.type === 'name' || t.type === 'number') continue;
+      if (t.type !== 'op') return -1;
+      if (t.value === '<') depth++;
+      else if (t.value === '>') depth--;
+      else if (t.value === '>>') depth -= 2;
+      else if (![',', '.', '::', '*', '&', '?', ':', '[', '(', '...', '+', '=', '->'].includes(t.value)) return -1;
+      if (depth <= 0) return k + 1;
+    }
+    return -1;
   }
 
-  protected range(start: Cursor, end: Cursor): SourceRange {
+  protected cursor(i = this.pos): Cursor {
+    const t = this.tok(i);
+    return { offset: t.offset, line: t.line, col: t.col };
+  }
+
+  /** Source span covering tokens [from, to). */
+  protected span(from: number, to: number): SourceRange {
+    const a = this.toks[Math.min(from, this.toks.length - 1)];
+    const b = this.toks[Math.max(from, Math.min(to, this.toks.length) - 1)] ?? a;
+    const lines = b.value.split('\n');
     return {
-      start: start.offset,
-      end: end.offset,
-      lineStart: start.line,
-      lineEnd: end.line,
-      columnStart: start.col,
-      columnEnd: end.col,
+      start: a.offset,
+      end: b.offset + b.value.length,
+      lineStart: a.line,
+      lineEnd: b.line + lines.length - 1,
+      columnStart: a.col,
+      columnEnd: (lines.length > 1 ? 1 : b.col) + lines[lines.length - 1].length,
     };
+  }
+
+  /** Source text covering tokens [from, to). */
+  protected text(from: number, to: number): string {
+    if (to <= from) return '';
+    const r = this.span(from, to);
+    return this.src.slice(r.start, r.end);
   }
 
   protected fullRange(): SourceRange {
-    return {
-      start: 0,
-      end: this.src.length,
-      lineStart: 1,
-      lineEnd: this.lineStarts.length,
-      columnStart: 1,
-      columnEnd: 1,
-    };
+    return { start: 0, end: this.src.length, lineStart: 1, lineEnd: this.lineStarts.length, columnStart: 1, columnEnd: 1 };
   }
 
-  protected addSymbol(s: RawSymbol): string {
-    this.symbols.push(s);
-    return s.id;
+  /** Add a symbol covering tokens [from, to) and link it to its parent. */
+  protected emit(
+    tag: string, kind: SymbolKind, name: string, from: number, to: number, parentId: string,
+    extra: Partial<RawSymbol> = {},
+  ): RawSymbol {
+    const sym: RawSymbol = { id: this.newId(tag), kind, name, range: this.span(from, to), parentId, metadata: {}, ...extra };
+    this.symbols.push(sym);
+    this.addEdge(parentId, sym.id, 'contains');
+    return sym;
+  }
+
+  /** Extend a symbol to the token before `to`, once its body has been parsed. */
+  protected close(sym: RawSymbol, from: number, to = this.pos): void {
+    sym.range = this.span(from, to);
   }
 
   protected addEdge(source: string | null, target: string, kind: EdgeKind, label?: string, confidence: Confidence = 'high', reason?: string): void {
     this.edges.push({ source, target, kind, label, confidence, reason });
   }
 
-  protected get parent(): string {
-    return this.scopeStack[this.scopeStack.length - 1] ?? this.fileId;
+  /** Run `fn` with the readable region cut down to end at `end`. */
+  protected within(end: number, fn: () => void): void {
+    const saved = this.limit;
+    this.limit = Math.min(saved, end);
+    fn();
+    this.limit = saved;
   }
 
-  protected isOp(v: string): boolean {
-    return this.peek().type === 'op' && this.peek().value === v;
+  /** Parse the `{ … }` at the cursor and leave the cursor just past it. */
+  protected parseBlock(parentId: string, kind: ScopeKind): void {
+    const close = this.closeOf(this.pos);
+    this.pos++;
+    this.within(close, () => this.parseScope(parentId, kind));
+    this.pos = Math.min(this.limit, close + 1);
   }
 
-  protected isKw(v: string): boolean {
-    return this.peek().type === 'name' && this.peek().value === v;
+  /** Parse a braced block or a single brace-less statement; returns its span. */
+  protected parseBody(parentId: string): SourceRange {
+    const from = this.pos;
+    if (this.isOp('{')) this.parseBlock(parentId, 'block');
+    else if (this.isOp(';')) this.pos++;
+    else if (!this.atEnd()) this.parseOne(parentId, 'block');
+    return this.span(from, Math.max(from + 1, this.pos));
   }
 
   /* ----------------------------- scope walker ----------------------------- */
 
-  /**
-   * Parse a brace-balanced (or file-level) scope. `scopeKind` tells us whether we
-   * are inside a class/struct (so bare `[type] name (` is a method) vs a file/function.
-   */
-  protected parseScope(parentId: string, scopeKind: 'file' | 'class' | 'function' | 'block' | 'namespace'): void {
-    // console.log(`DEBUG parseScope ENTER: pos=0, src length=${this.src.length}`);
-    let guard = 0;
+  protected parseScope(parentId: string, kind: ScopeKind): void {
     while (!this.atEnd()) {
-      if (guard++ > this.toks.length * 4 + 64) {
-        // Safety valve: if we ever loop without making progress we bail rather than hang.
-        this.addDiag('Parser abandoned scope to avoid infinite loop.', 'info');
-        break;
-      }
-      const tok = this.peek();
-      if (tok.type === 'op' && tok.value === '}') {
-        // closing brace of this scope — caller consumes it.
-        if ((globalThis as any).__DBG) console.log('SCOPE exit', scopeKind, 'at }');
-        return;
-      }
-      // Skip leading modifiers (public/private/static/async/...) so `public class X`
-      // and `static async Task` resolve to the real declaration keyword.
-      this.skipModifiers();
-      // Access-specifier labels inside a class/struct body: `public:`, `private:`, `protected:`.
-      if (scopeKind === 'class' && tok.type === 'name' && CLikeParser.ACCESS_LABELS.has(tok.value)) {
-        const after = this.toks[this.pos + 1];
-        if (after && after.type === 'op' && after.value === ':') {
-          this.pos += 2;
-          continue;
-        }
-      }
       const before = this.pos;
-
-      // module / package / namespace keyword at scope start
-      if (this.matchesKeyword(this.cfg.moduleKeyword) || this.matchesKeyword(this.cfg.namespaceKeyword)) {
-        this.parseModuleOrNamespace(parentId);
-        continue;
-      }
-
-      // import / include / using-as-import
-      // In preprocessor mode the whole `#include <x.h>` line is one token, so we also
-      // match by prefix.
-      if (this.matchesKeyword(this.cfg.importKeyword) ||
-          (this.cfg.importKeyword?.startsWith('#') && this.peek().type === 'name' && this.peek().value.startsWith(this.cfg.importKeyword))) {
-        this.parseImport(parentId);
-        continue;
-      }
-
-      // class / struct / interface / enum / type-alias
-      if (this.matchesKeyword(this.cfg.classKeyword) || this.matchesKeyword(this.cfg.structKeyword)) {
-        this.parseClassLike(parentId);
-        continue;
-      }
-      if (this.matchesKeyword(this.cfg.interfaceKeyword)) {
-        this.parseInterface(parentId);
-        continue;
-      }
-      if (this.matchesKeyword(this.cfg.enumKeyword)) {
-        this.parseEnum(parentId);
-        continue;
-      }
-      if (this.matchesKeyword(this.cfg.typeKeyword)) {
-        if (this.tryParseTypeAlias(parentId)) continue;
-      }
-
-      // control flow
-      if (this.matchesKeyword(this.cfg.ifKeyword)) { this.parseIf(parentId); continue; }
-      if (this.matchesKeyword(this.cfg.forKeyword)) { this.parseLoop(parentId, 'for'); continue; }
-      if (this.matchesKeyword(this.cfg.whileKeyword)) { this.parseLoop(parentId, 'while'); continue; }
-      if (this.matchesKeyword(this.cfg.doKeyword)) { this.parseDoWhile(parentId); continue; }
-      if (this.matchesKeyword(this.cfg.switchKeyword)) { this.parseSwitch(parentId); continue; }
-      if (this.matchesKeyword(this.cfg.matchKeyword)) { this.parseMatch(parentId); continue; }
-      if (this.matchesKeyword(this.cfg.returnKeyword)) { this.parseReturn(parentId); continue; }
-      if (this.matchesKeyword(this.cfg.throwKeyword)) { this.parseThrow(parentId); continue; }
-      if (this.matchesKeyword(this.cfg.tryKeyword)) { this.parseTry(parentId); continue; }
-      if (this.matchesKeyword(this.cfg.deferKeyword)) { this.skipStatement(parentId); continue; }
-
-      // language-specific hook (Go go/chan, Rust impl/borrow, C# Task.Run hint)
-      if (this.visitSpecial(parentId, scopeKind)) continue;
-
-      // function / method / variable / expression statement
-      const consumed = this.parseStatement(parentId, scopeKind);
-      if (!consumed && this.pos === before) {
-        // nothing recognized — skip to statement end to avoid infinite loop
-        this.skipStatement(parentId);
-        if (this.pos === before) { this.pos++; }
-      }
+      this.parseOne(parentId, kind);
+      if (this.pos <= before) this.pos = before + 1; // always make progress
     }
   }
 
   protected matchesKeyword(kw?: string): boolean {
-    return !!kw && this.isKw(kw);
+    return this.isKw(kw);
   }
 
-  /** Access-specifier labels that appear as bare `public:`/`private:`/`protected:` in a C++ class body. */
-  protected static ACCESS_LABELS = new Set(['public', 'private', 'protected']);
-
-  /** Modifier words that may precede a declaration keyword (public/private/static/async…). */
-  protected static MODIFIERS = new Set([
-    'public', 'private', 'protected', 'internal', 'static', 'final', 'abstract',
-    'virtual', 'override', 'readonly', 'sealed', 'const', 'volatile', 'mut', 'pub',
-    'unsafe', 'explicit', 'implicit', 'export', 'default', 'synchronized', 'native',
-    'transient', 'strictfp', 'async', 'extern', 'register', 'auto',
+  /** Modifier words that may precede a declaration. */
+  protected modifiers = new Set([
+    'public', 'private', 'protected', 'internal', 'static', 'final', 'abstract', 'virtual', 'override',
+    'readonly', 'sealed', 'partial', 'const', 'constexpr', 'consteval', 'constinit', 'volatile', 'inline',
+    'explicit', 'implicit', 'export', 'synchronized', 'native', 'transient', 'strictfp', 'async',
+    'extern', 'register', 'friend', 'unsafe', 'event', 'required', 'mutable', 'thread_local', 'default',
   ]);
 
-  /**
-   * Advance past leading modifier tokens so `public class X`, `static async Task`,
-   * `private void f()` resolve to the real declaration keyword instead of being read
-   * as a variable named after the modifier.
-   */
-  protected skipModifiers(): void {
-    let guard = 0;
-    while (guard++ < 64) {
-      const t = this.peek();
-      if (t.type !== 'name' || !CLikeParser.MODIFIERS.has(t.value)) break;
-      // Only skip if it genuinely looks like a modifier prefix: the next *significant*
-      // token is either another modifier or a declaration/class keyword. Otherwise this
-      // word is being used as an identifier/type and we must not consume it.
-      let j = this.pos + 1;
-      while (j < this.toks.length && this.toks[j].type !== 'name' && this.toks[j].type !== 'op') j++;
-      const nx = this.toks[j];
-      if (!nx) break;
-      const nxIsModifier = nx.type === 'name' && CLikeParser.MODIFIERS.has(nx.value);
-      const nxIsDecl = nx.type === 'name' && this.isDeclarationKeywordName(nx.value);
-      if (nxIsModifier || nxIsDecl) this.pos = j;
-      else break;
+  /** Skip leading modifiers; returns those seen. */
+  protected skipModifiers(): Set<string> {
+    const seen = new Set<string>();
+    while (this.peek().type === 'name' && this.modifiers.has(this.peek().value)) {
+      const nx = this.peek(1);
+      // `default:` / `synchronized (x)` / `friend = 1` use the word for something else.
+      if (nx.type === 'op' && !['{', '[', '*', '&', '::', '~', '<', '@'].includes(nx.value)) break;
+      seen.add(this.peek().value);
+      this.pos++;
+      if (this.peek().type === 'string') this.pos++; // extern "C"
     }
+    return seen;
   }
 
-  /** True if `name` is one of this language's declaration-starting keywords. */
-  protected isDeclarationKeywordName(name: string): boolean {
+  /** Parse exactly one declaration or statement. */
+  protected parseOne(parentId: string, scope: ScopeKind): void {
     const c = this.cfg;
-    return !!(
-      c.moduleKeyword === name || c.namespaceKeyword === name ||
-      c.classKeyword === name || c.structKeyword === name ||
-      c.interfaceKeyword === name || c.enumKeyword === name ||
-      c.typeKeyword === name || c.importKeyword === name ||
-      c.extendsKeyword === name || c.implementsKeyword === name ||
-      c.ifKeyword === name || c.forKeyword === name || c.whileKeyword === name ||
-      c.doKeyword === name || c.switchKeyword === name || c.matchKeyword === name ||
-      c.returnKeyword === name || c.throwKeyword === name || c.tryKeyword === name ||
-      c.deferKeyword === name
-    );
-  }
+    const first = this.peek();
 
-  protected skipStatement(parentId: string): void {
-    // capture calls/refs while skipping, then advance to statement terminator
-    const start = this.cursor();
-    const startIdx = this.pos;
-    let depth = 0;
-    while (!this.atEnd()) {
-      const t = this.peek();
-      if (t.type === 'op' && t.value === '{') depth++;
-      else if (t.type === 'op' && t.value === '}') { if (depth > 0) depth--; else break; }
-      else if (t.type === 'op' && t.value === ';') break;
-      if (depth === 0 && this.cfg.statementTerminator === 'newline' && this.pos > startIdx && this.atLineEnd()) break;
-      this.captureCallsInStatement();
-      this.pos++;
-    }
-    if (this.isOp(';')) this.pos++;
-  }
-
-  /** Best-effort: when skipping a statement, still record `name(` calls as call edges. */
-  protected captureCallsInStatement(): void {
-    // handled by parseExpressionStream instead; kept simple here
-  }
-
-  /* ----------------------------- declarations ----------------------------- */
-
-  protected parseModuleOrNamespace(parentId: string): void {
-    const kw = this.peek().value;
-    const start = this.cursor();
-    this.pos++; // keyword
-    let name = '';
-    if (this.peek().type === 'name') {
-      name = this.peek().value;
-      this.pos++;
-    }
-    if (kw === this.cfg.moduleKeyword) {
-      const id = this.newId('mod');
-      this.addSymbol({ id, kind: 'module', name: name || kw, range: this.range(start, this.cursor()), parentId, metadata: {} });
-      this.addEdge(parentId, id, 'contains');
-      if (this.isOp('{')) {
+    if (first.type === 'op') {
+      if (first.value === '{') { this.parseBlock(parentId, scope === 'class' ? 'function' : scope); return; }
+      if (first.value === ';' || first.value === '}' || first.value === ')' || first.value === ']' || first.value === ',') {
         this.pos++;
-        this.scopeStack.push(id);
-        this.parseScope(id, 'namespace');
-        if (this.isOp('}')) this.pos++;
-        this.scopeStack.pop();
-      } else if (this.isOp(';')) {
-        this.pos++;
+        return;
       }
+      if (first.value === '@') { // Java annotation
+        this.pos += 2;
+        while (this.isOp('.')) this.pos += 2;
+        if (this.isOp('(')) this.pos = this.next(this.pos);
+        return;
+      }
+      if (first.value === '[' && c.language === 'csharp') { // attribute
+        this.pos = this.next(this.pos);
+        return;
+      }
+    }
+
+    if (first.type === 'name' && first.value.startsWith('#')) { this.parsePreprocessor(parentId); return; }
+
+    const start = this.pos;
+    if (this.visitSpecial(parentId, scope)) return;
+    this.pos = start;
+    const mods = this.skipModifiers();
+    // `public:` — an access label, not a declaration.
+    if (scope === 'class' && this.peek().type === 'name' && this.opAt(this.pos + 1, ':') &&
+        ['public', 'private', 'protected'].includes(this.peek().value)) {
+      this.pos += 2;
       return;
     }
-    // namespace
-    const id = this.newId('mod');
-    this.addSymbol({ id, kind: 'module', name: name || kw, range: this.range(start, this.cursor()), parentId, metadata: { variant: 'namespace' } });
-    this.addEdge(parentId, id, 'contains');
-    if (this.isOp('{')) {
-      this.pos++;
-      this.scopeStack.push(id);
-      this.parseScope(id, 'namespace');
-      if (this.isOp('}')) this.pos++;
-      this.scopeStack.pop();
-    } else if (this.isOp(';')) {
+    if (this.isOp('{')) return; // `static { … }` / `unsafe { … }`: the block is next
+
+    if (this.isKw(c.moduleKeyword) || this.isKw(c.namespaceKeyword)) { this.parseModule(parentId, start); return; }
+    if (this.isKw(c.importKeyword)) { this.parseImport(parentId); return; }
+    if (this.isKw('template') && this.opAt(this.pos + 1, '<')) {
+      const past = this.skipAngles(this.pos + 1);
+      this.pos = past > 0 ? past : this.pos + 1;
+      this.parseOne(parentId, scope);
+      return;
+    }
+    if (this.isKw(c.typeKeyword) && this.parseTypeAlias(parentId, start)) return;
+    if (this.startsTypeDefinition()) { this.parseTypeDefinition(parentId, start); return; }
+    if (this.isKw(c.functionKeyword) && this.parseKeywordFunction(parentId, scope, start)) return;
+
+    if (this.isKw(c.ifKeyword)) { this.parseIf(parentId); return; }
+    if (this.isKw(c.forKeyword) || this.isKw(c.foreachKeyword)) { this.parseFor(parentId); return; }
+    if (this.isKw(c.whileKeyword)) { this.parseWhile(parentId); return; }
+    if (this.isKw(c.doKeyword)) { this.parseDoWhile(parentId); return; }
+    if (this.isKw(c.matchKeyword)) { this.parseMatch(parentId); return; }
+    if (this.isKw(c.switchKeyword) || c.extraSwitchKeywords?.some((k) => this.isKw(k))) { this.parseSwitch(parentId); return; }
+    if (this.isKw(c.returnKeyword)) { this.parseReturn(parentId); return; }
+    if (this.isKw(c.throwKeyword)) { this.parseThrow(parentId); return; }
+    if (this.isKw(c.tryKeyword)) { this.parseTry(parentId); return; }
+
+    this.parseStatement(parentId, scope, start, mods);
+  }
+
+  /** Language hook. Return true when the construct at the cursor was consumed. */
+  protected visitSpecial(_parentId: string, _scope: ScopeKind): boolean {
+    return false;
+  }
+
+  /* ----------------------------- modules & imports ----------------------------- */
+
+  protected parsePreprocessor(parentId: string): void {
+    const line = this.peek().value;
+    const at = this.pos++;
+    const inc = line.match(/^#\s*include\s*([<"])([^>"]+)[>"]/);
+    if (inc) {
+      const sym = this.emit('imp', 'import', inc[2], at, at + 1, parentId, { importTarget: inc[2], isExternal: inc[1] === '<' });
+      this.addEdge(sym.id, sym.id, 'imports', inc[2]);
+      return;
+    }
+    const def = line.match(/^#\s*define\s+([A-Za-z_]\w*)(\([^)]*\))?\s*([\s\S]*)/);
+    // Include guards (`#define FOO_H`) carry no value and are only noise in a graph.
+    if (def && def[3]) {
+      this.emit('var', 'variable', def[1], at, at + 1, parentId, { metadata: { kind: 'macro', value: def[3] } });
+    }
+  }
+
+  protected parseModule(parentId: string, start: number): void {
+    this.pos++; // keyword
+    const from = this.pos;
+    while (this.peek().type === 'name' || this.isOp('.') || this.isOp('::')) {
+      if (this.pos > from && this.peek().type === 'name' && this.tok(this.pos - 1).type === 'name') break;
       this.pos++;
     }
+    const name = this.text(from, this.pos) || '(anonymous)';
+    const sym = this.emit('mod', 'module', name, start, this.pos, parentId);
+    if (this.isOp('{')) this.parseBlock(sym.id, 'namespace');
+    else if (this.isOp(';')) this.pos++;
+    this.close(sym, start);
   }
 
   protected parseImport(parentId: string): void {
-    const start = this.cursor();
-    const kw = this.peek().value;
-    this.pos++; // import / using / include
-    let target = '';
-    // #include -> next token is the path (e.g. "stdio.h"). When preprocessor mode is on,
-    // the whole `#include <stdio.h>` line is captured as one name token, so we parse the
-    // path straight out of the keyword string.
-    if (kw.startsWith('#include')) {
-      const m = kw.match(/#include\s*[<"]([^>"]+)[>"]/);
-      target = m ? m[1] : kw.replace(/^#include\s*/, '').replace(/^[<"]|[>"]$/g, '');
-    } else {
-      // Go grouped import: `import ( "fmt" "time" )`. When we see a '(' open the block
-      // and emit one import symbol per path string (Go has no ';' terminators inside).
-      if (this.isOp('(')) {
-        this.pos++; // (
-        while (!this.atEnd() && !this.isOp(')')) {
-          const t = this.peek();
-          if (t.type === 'string') {
-            const path = t.value.replace(/"/g, '').replace(/'/g, '').trim();
-            const id = this.newId('imp');
-            this.addSymbol({
-              id, kind: 'import', name: path, range: this.range(this.cursor(), this.cursor()),
-              parentId, importTarget: path, isExternal: true, metadata: {},
-            });
-            this.addEdge(parentId, id, 'contains');
-            this.addEdge(id, id, 'imports', path);
-          }
-          this.pos++;
-        }
-        if (this.isOp(')')) this.pos++;
-        return;
-      }
-      // single import: `import "fmt"` or `import java.util.List;`
-      const parts: string[] = [];
-      while (!this.atEnd() && !this.isOp(';') && !this.isOp('{')) {
-        const t = this.peek();
-        if (t.type === 'string') { parts.push(t.value); this.pos++; break; }
-        if (t.type === 'name' || t.value === '.') parts.push(t.value);
-        this.pos++;
-      }
-      target = parts.join('').replace(/"/g, '').replace(/'/g, '').trim();
+    const start = this.pos;
+    this.pos++; // keyword
+    // C# resource blocks: `using (var s = …) { … }` and `using var s = …;`
+    if (this.isOp('(')) {
+      const close = this.closeOf(this.pos);
+      this.captureCalls(parentId, this.pos + 1, close);
+      this.pos = Math.min(this.limit, close + 1);
+      return;
     }
-    const id = this.newId('imp');
-    const isExternal = !target.startsWith('.') && !target.startsWith('/') && !target.startsWith('\'');
-    this.addSymbol({
-      id, kind: 'import', name: target || kw, range: this.range(start, this.cursor()),
-      parentId, importTarget: target, isExternal, metadata: {},
-    });
-    this.addEdge(parentId, id, 'contains');
-    this.addEdge(id, id, 'imports', target);
+    if (this.isKw('var')) return;
+    const end = this.statementEnd(this.pos);
+    const target = this.text(this.pos, end).replace(/^static\s+/, '').replace(/["'`]/g, '').replace(/\s+/g, ' ').trim();
+    this.addImport(parentId, target || this.toks[start].value, start, end);
+    this.pos = end;
     if (this.isOp(';')) this.pos++;
   }
 
-  /**
-   * Parse a class/struct declaration. Handles inheritance markers:
-   *  - C++  : class Dog : public Animal
-   *  - Java : class Dog extends Animal, implements I
-   *  - C#   : class Dog : Animal, IFace
-   *  - Rust : struct Dog { ... }  (no inheritance; impl used elsewhere)
-   */
-  protected parseClassLike(parentId: string): void {
-    const kw = this.peek().value;
-    const start = this.cursor();
-    this.pos++; // class / struct
-    const nameTok = this.peek();
-    const name = nameTok.type === 'name' ? nameTok.value : '(anon)';
-    if (nameTok.type === 'name') this.pos++;
-
-    // register in name index so methods/ctors resolve
-    const classId = this.newId('cls');
-    const kind: 'class' | 'struct' = kw === this.cfg.structKeyword ? 'struct' : 'class';
-    this.addSymbol({ id: classId, kind, name, range: this.range(start, this.cursor()), parentId, params: [], metadata: { variant: kw } });
-    this.addEdge(parentId, classId, 'contains');
-    this.nameIndex.set(name, classId);
-
-    // inheritance / base list
-    this.parseBaseList(classId);
-
-    if (this.isOp('{')) {
-      const closeIdx = matchingBraceOffset(this.toks, this.pos);
-      this.pos++; // consume '{'
-      this.scopeStack.push(classId);
-      this.parseScope(classId, 'class');
-      // jump to after the matching '}'
-      this.pos = closeIdx + 1;
-      this.scopeStack.pop();
-    } else if (this.isOp(';')) {
-      this.pos++;
-    }
+  protected addImport(parentId: string, target: string, from: number, to: number): void {
+    const isExternal = !target.startsWith('.') && !target.startsWith('/');
+    const sym = this.emit('imp', 'import', target, from, to, parentId, { importTarget: target, isExternal });
+    this.addEdge(sym.id, sym.id, 'imports', target);
   }
 
-  protected parseBaseList(classId: string): void {
-    // handle `:`, `extends`, `implements`
-    let sawColon = false;
-    if (this.isOp(':')) { this.pos++; sawColon = true; }
-    if (this.matchesKeyword(this.cfg.extendsKeyword)) {
-      this.pos++;
-      this.consumeBase(classId, 'inherits');
-    }
-    if (this.matchesKeyword(this.cfg.implementsKeyword)) {
-      this.pos++;
-      do {
-        this.consumeBase(classId, 'implements');
-      } while (this.isOp(','));
-    }
-    if (sawColon) {
-      // C++ / C# base list: a, b, c (with optional access keyword like public/private)
-      while (!this.atEnd() && !this.isOp('{') && !this.isOp(';')) {
-        const t = this.peek();
-        if (t.type === 'name') {
-          const base = t.value;
-          this.pos++;
-          this.addEdge(classId, classId, 'inherits', base);
-          this.nameIndex.get(base);
-          if (this.isOp(',')) { this.pos++; continue; }
-          break;
-        } else if (this.isOp(',')) {
-          this.pos++;
-          continue;
-        } else {
-          this.pos++;
-        }
-      }
-    }
+  /* ----------------------------- types ----------------------------- */
+
+  private isTypeKeyword(v: string): boolean {
+    const c = this.cfg;
+    return v === c.classKeyword || v === c.structKeyword || v === c.interfaceKeyword || v === c.enumKeyword ||
+      !!c.extraClassKeywords?.includes(v);
   }
 
-  protected consumeBase(classId: string, kind: 'inherits' | 'implements'): void {
+  /** `struct Foo {` defines a type; `struct Foo *p = …` merely mentions one. */
+  protected startsTypeDefinition(): boolean {
     const t = this.peek();
-    if (t.type === 'name') {
-      const base = t.value;
-      this.pos++;
-      this.addEdge(classId, classId, kind, base);
+    if (t.type !== 'name' || !this.isTypeKeyword(t.value)) return false;
+    let i = this.pos + 1;
+    while (this.tok(i).type === 'name' && this.isTypeKeyword(this.tok(i).value)) i++; // `enum class`
+    if (this.opAt(i, '{')) return true;
+    if (this.tok(i).type !== 'name') return false;
+    i++;
+    const nx = this.tok(i);
+    if (nx.type === 'name') {
+      return [this.cfg.extendsKeyword, this.cfg.implementsKeyword, 'where', 'final', 'permits'].includes(nx.value);
     }
-    // skip through generics / template
-    while (this.isOp('<')) {
-      let depth = 0;
-      while (!this.atEnd()) {
-        if (this.isOp('<')) depth++;
-        else if (this.isOp('>')) { depth--; if (depth === 0) { this.pos++; break; } }
-        this.pos++;
+    return nx.type === 'op' && ['{', ':', ';', '<', '('].includes(nx.value);
+  }
+
+  protected parseTypeDefinition(parentId: string, start: number, fallbackName = '(anonymous)'): RawSymbol | null {
+    const c = this.cfg;
+    const kw = this.peek().value;
+    this.pos++;
+    while (this.peek().type === 'name' && this.isTypeKeyword(this.peek().value)) this.pos++;
+    let name = fallbackName;
+    if (this.peek().type === 'name') { name = this.peek().value; this.pos++; }
+    // A bodiless `struct Foo;` only announces the type in C/C++.
+    if (this.isOp(';') && (c.language === 'c' || c.language === 'cpp')) { this.pos++; return null; }
+
+    const kind: SymbolKind =
+      kw === c.enumKeyword ? 'enum'
+        : kw === c.interfaceKeyword ? 'interface'
+          : kw === 'struct' || kw === 'union' ? 'struct' : 'class';
+    const sym = this.emit(kind === 'enum' ? 'enum' : kind === 'interface' ? 'iface' : 'cls', kind, name, start, this.pos, parentId,
+      { params: [], metadata: { variant: kw } });
+    if (!this.typeIndex.has(name)) this.typeIndex.set(name, sym.id);
+
+    const generic = this.skipAngles(this.pos);
+    if (generic > 0) this.pos = generic;
+    if (this.isOp('(')) this.pos = this.next(this.pos); // record / tuple-struct components
+    this.parseBases(sym, kind);
+
+    if (this.isOp('{')) {
+      if (kind === 'enum') {
+        // Constants first; Java allows members after a `;`.
+        const close = this.closeOf(this.pos);
+        let i = this.pos + 1;
+        while (i < close && !this.opAt(i, ';')) i = this.next(i);
+        this.pos = Math.min(i + 1, close);
+        this.within(close, () => this.parseScope(sym.id, 'class'));
+        this.pos = Math.min(this.limit, close + 1);
+      } else {
+        this.parseBlock(sym.id, 'class');
       }
     }
-    if (this.isOp(',')) this.pos++;
+    this.close(sym, start);
+    if (this.isOp(';')) this.pos++;
+    return sym;
   }
 
-  protected parseInterface(parentId: string): void {
-    const start = this.cursor();
-    this.pos++; // interface
-    const nameTok = this.peek();
-    const name = nameTok.type === 'name' ? nameTok.value : '(anon)';
-    if (nameTok.type === 'name') this.pos++;
-    const id = this.newId('iface');
-    this.addSymbol({ id, kind: 'interface', name, range: this.range(start, this.cursor()), parentId, params: [], metadata: {} });
-    this.addEdge(parentId, id, 'contains');
-    this.nameIndex.set(name, id);
-    if (this.isOp('{')) {
-      const closeIdx = matchingBraceOffset(this.toks, this.pos);
-      this.pos++;
-      // interface body: methods declared without bodies (name ( ... ) ;)
-      this.scopeStack.push(id);
-      this.parseScope(id, 'class');
-      this.pos = closeIdx + 1;
-      this.scopeStack.pop();
-    } else if (this.isOp(';')) {
-      this.pos++;
+  /** `: public Base, IFace` / `extends Base implements I, J` up to the body. */
+  protected parseBases(sym: RawSymbol, symKind: SymbolKind): void {
+    let kind: 'inherits' | 'implements' = 'inherits';
+    let last = '';
+    const flush = () => {
+      if (last) this.addEdge(sym.id, sym.id, this.baseKind(last, kind, symKind), last);
+      last = '';
+    };
+    while (!this.atEnd() && !this.isOp('{') && !this.isOp(';')) {
+      const t = this.peek();
+      const angle = this.skipAngles(this.pos);
+      if (angle > 0) { this.pos = angle; continue; }
+      if (t.type === 'name') {
+        if (t.value === 'where' || t.value === 'permits') {
+          flush();
+          while (!this.atEnd() && !this.isOp('{') && !this.isOp(';')) this.pos++;
+          return;
+        }
+        if (t.value === this.cfg.extendsKeyword) { flush(); kind = 'inherits'; }
+        else if (t.value === this.cfg.implementsKeyword) { flush(); kind = 'implements'; }
+        else if (!['public', 'private', 'protected', 'virtual', 'final'].includes(t.value)) last = t.value;
+      } else if (t.value === ',' || t.value === '+') flush();
+      this.pos = this.next(this.pos);
     }
+    flush();
   }
 
-  protected parseEnum(parentId: string): void {
-    const start = this.cursor();
-    this.pos++; // enum
-    const nameTok = this.peek();
-    const name = nameTok.type === 'name' ? nameTok.value : '(anon)';
-    if (nameTok.type === 'name') this.pos++;
-    const id = this.newId('enum');
-    this.addSymbol({ id, kind: 'enum', name, range: this.range(start, this.cursor()), parentId, params: [], metadata: {} });
-    this.addEdge(parentId, id, 'contains');
-    this.nameIndex.set(name, id);
-    // skip body
-    if (this.isOp('{')) {
-      const closeIdx = matchingBraceOffset(this.toks, this.pos);
-      this.pos = closeIdx + 1;
+  protected baseKind(_base: string, declared: 'inherits' | 'implements', _symKind: SymbolKind): 'inherits' | 'implements' {
+    return declared;
+  }
+
+  /** `typedef … Name;` / `type Name = …;`. Returns true when consumed. */
+  protected parseTypeAlias(parentId: string, start: number): boolean {
+    this.pos++; // keyword
+    if (this.startsTypeDefinition()) {
+      // typedef struct Node { … } Node;
+      let i = this.pos;
+      while (i < this.limit && !this.opAt(i, '{') && !this.opAt(i, ';')) i++;
+      const after = this.opAt(i, '{') ? this.next(i) : i;
+      const alias = this.tok(after).type === 'name' ? this.tok(after).value : undefined;
+      const sym = this.parseTypeDefinition(parentId, start, alias);
+      if (sym && alias && !this.typeIndex.has(alias)) this.typeIndex.set(alias, sym.id);
+      this.pos = Math.max(this.pos, this.statementEnd(this.pos));
       if (this.isOp(';')) this.pos++;
-    } else if (this.isOp(';')) {
-      this.pos++;
+      return true;
     }
-  }
-
-  /** type alias: `type X = ...` (Go/Rust) or `typedef ... X;` (C). Returns true if consumed. */
-  protected tryParseTypeAlias(parentId: string): boolean {
-    // Rust `type X = ...;` / Go `type X struct { ... }`
-    const start = this.cursor();
-    this.pos++; // type
-    const nameTok = this.peek();
-    if (nameTok.type !== 'name') return false;
-    const name = nameTok.value;
-    this.pos++;
-    if (this.isOp('=')) {
-      this.pos++;
-      // skip rhs
-      while (!this.atEnd() && !this.isOp(';') && !this.isOp('{') && !this.isOp('}')) this.pos++;
-    }
-    // Go `type X struct { ... }`
-    if (this.matchesKeyword(this.cfg.structKeyword)) {
-      this.pos++;
-    }
-    const id = this.newId('type');
-    this.addSymbol({ id, kind: 'type', name, range: this.range(start, this.cursor()), parentId, metadata: {} });
-    this.addEdge(parentId, id, 'contains');
-    this.nameIndex.set(name, id);
-    if (this.isOp('{')) {
-      const closeIdx = matchingBraceOffset(this.toks, this.pos);
-      this.pos = closeIdx + 1;
-    }
+    const end = this.statementEnd(this.pos);
+    let name = '';
+    if (this.toks[start].value === 'typedef') {
+      for (let i = this.pos; i < end; i = this.next(i)) if (this.tok(i).type === 'name') name = this.tok(i).value;
+    } else if (this.peek().type === 'name') name = this.peek().value;
+    if (!name) return false;
+    const sym = this.emit('type', 'type', name, start, end, parentId);
+    this.typeIndex.set(name, sym.id);
+    this.pos = end;
     if (this.isOp(';')) this.pos++;
     return true;
+  }
+
+  /* ----------------------------- functions ----------------------------- */
+
+  /**
+   * Emit a function whose parameter list opens at `paren`, then parse its body. The
+   * cursor ends after the body (or the prototype's `;`).
+   */
+  protected parseFunctionAt(parentId: string, name: string, paren: number, start: number, isMethod: boolean, mods?: Set<string>): RawSymbol {
+    const close = this.closeOf(paren);
+    const params = this.readParams(paren + 1, close);
+    const sym = this.emit(isMethod ? 'method' : 'func', isMethod ? 'method' : 'function', name, start, close + 1, parentId,
+      { params, metadata: mods?.has('async') ? { async: true } : {} });
+    this.pos = Math.min(this.limit, close + 1);
+    const body = this.findBody(this.pos);
+    if (this.opAt(body, '{')) {
+      // Constructor initializers (`: a(f(x))`) may call things too.
+      if (this.isOp(':')) this.captureCalls(sym.id, this.pos + 1, body, true);
+      this.pos = body;
+      this.varIndex = new Map();
+      this.parseBlock(sym.id, 'function');
+    } else if (this.opAt(body, '=>')) {
+      const end = this.statementEnd(body);
+      const ret = this.emit('ret', 'return', `return ${clip(this.text(body + 1, end))}`, body + 1, end, sym.id,
+        { metadata: { expression: this.text(body + 1, end) } });
+      this.captureCalls(ret.id, body + 1, end);
+      this.pos = end;
+    } else {
+      sym.metadata = { ...sym.metadata, prototype: true };
+      this.pos = body;
+    }
+    this.close(sym, start, Math.max(this.pos, close + 1));
+    if (this.isOp(';')) this.pos++;
+    return sym;
+  }
+
+  /** From just after a parameter list, find the `{`, `=>` or `;` that ends the header. */
+  protected findBody(i: number): number {
+    const newline = this.cfg.statementTerminator === 'newline';
+    for (; i < this.limit; i = this.next(i)) {
+      const t = this.tok(i);
+      if (t.type !== 'op') continue;
+      if (t.value === '{') {
+        // Go result types can contain braces of their own: `interface{}`.
+        const prev = this.tok(i - 1).value;
+        if (newline && (prev === 'interface' || prev === 'struct')) continue;
+        return i;
+      }
+      if (t.value === ';' || t.value === '=>' || t.value === '}') return i;
+    }
+    return this.limit;
+  }
+
+  /** `fn name<T>(…)` / `func name(…)`. */
+  protected parseKeywordFunction(parentId: string, scope: ScopeKind, start: number): boolean {
+    if (this.peek(1).type !== 'name') return false;
+    const name = this.peek(1).value;
+    let i = this.pos + 2;
+    const angle = this.skipAngles(i);
+    if (angle > 0) i = angle;
+    else if (this.opAt(i, '[')) i = this.next(i); // Go type parameters
+    if (!this.opAt(i, '(')) return false;
+    this.parseFunctionAt(parentId, name, i, start, scope === 'class');
+    return true;
+  }
+
+  /** Split tokens [from, to) at top-level commas. */
+  protected splitCommas(from: number, to: number): [number, number][] {
+    const out: [number, number][] = [];
+    let s = from;
+    for (let i = from; i < to;) {
+      const angle = this.skipAngles(i);
+      if (angle > 0 && angle <= to) { i = angle; continue; }
+      if (this.opAt(i, ',')) { out.push([s, i]); s = i + 1; }
+      i = this.next(i);
+    }
+    if (s < to) out.push([s, to]);
+    return out;
+  }
+
+  protected readParams(from: number, to: number): string[] {
+    const names: string[] = [];
+    for (const [a, b] of this.splitCommas(from, to)) {
+      const n = this.paramName(a, b);
+      if (n) names.push(n);
+    }
+    return names;
+  }
+
+  /** C-family order is `Type name = default`: the name is the last word before `=`. */
+  protected paramName(from: number, to: number): string | null {
+    let name: string | null = null;
+    let words = 0;
+    for (let i = from; i < to;) {
+      const angle = this.skipAngles(i);
+      if (angle > 0) { i = angle; continue; }
+      const t = this.tok(i);
+      if (t.type === 'op' && t.value === '=') break;
+      if (t.type === 'name') { name = t.value; words++; }
+      i = this.next(i);
+    }
+    if (words === 1 && name && this.cfg.typePrefixes?.includes(name)) return null; // `int` / `void`
+    return name;
+  }
+
+  /** A prototype adds nothing once its definition is present, and would make calls ambiguous. */
+  private dropPrototypes(): void {
+    const defined = new Set(
+      this.symbols.filter((s) => (s.kind === 'function' || s.kind === 'method') && !s.metadata?.prototype)
+        .map((s) => `${s.parentId}\u0000${s.name}`),
+    );
+    const drop = new Set(
+      this.symbols.filter((s) => s.metadata?.prototype && defined.has(`${s.parentId}\u0000${s.name}`)).map((s) => s.id),
+    );
+    if (!drop.size) return;
+    this.symbols = this.symbols.filter((s) => !drop.has(s.id));
+    this.edges = this.edges.filter((e) => !drop.has(e.target) && !(e.source && drop.has(e.source)));
   }
 
   /* ----------------------------- statements ----------------------------- */
 
-  /**
-   * Parse a top-level or in-class statement. Returns true if it consumed something.
-   * Detects:
-   *  - function/method: [type] name ( params ) { body }
-   *  - variable/assignment: including pointers (`*p = &x`)
-   *  - expression with calls
-   */
-  protected parseStatement(parentId: string, scopeKind: 'file' | 'class' | 'function' | 'block' | 'namespace'): boolean {
-    // Save start
-    const start = this.cursor();
-
-    // `await X(...)` is an expression statement (it produces an await edge), not a
-    // declaration. If we fall through to the type-prefix scan it gets misread as a
-    // function named after the callee — so bail out to the expression handler.
-    if (this.matchesKeyword(this.cfg.awaitKeyword)) {
-      return this.parseExpressionStatement(parentId);
+  /** Index of the token that ends the statement starting at `from` (exclusive). */
+  protected statementEnd(from: number): number {
+    const newline = this.cfg.statementTerminator === 'newline';
+    let i = from;
+    while (i < this.limit) {
+      if (this.opAt(i, ';') || this.opAt(i, '}')) return i;
+      const last = Math.max(i, this.next(i) - 1);
+      i = last + 1;
+      if (newline && i < this.limit && this.toks[i].line > this.toks[last].line && this.endsStatement(this.toks[last])) return i;
     }
-
-    // Detect pointer/reference declarator at statement start:  `TYPE *name ...`
-    // We look for a declarator name followed by `(` => function, else treat as var.
-
-    // Scan a type specifier: names, *, &, ::, <>, [], but stop at the declarator name.
-    let p = this.pos;
-    // Reads the type prefix; returns the index of the declarator name token (or -1).
-    const declNameIdx = this.findDeclaratorName(p);
-    if (declNameIdx < 0) {
-      // Not a declaration; treat as expression statement (capture calls).
-      return this.parseExpressionStatement(parentId);
-    }
-    const nameTok = this.toks[declNameIdx];
-    // Is it a function? name followed by ( at depth 0
-    let k = declNameIdx + 1;
-    // skip whitespace tokens already consumed; look at next significant
-    while (k < this.toks.length && this.toks[k].type !== 'op' && this.toks[k].type !== 'name') k++;
-    const afterName = this.toks[k];
-    if (afterName && afterName.type === 'op' && afterName.value === '(') {
-      // function/method
-      this.pos = declNameIdx;
-      const isMethod = scopeKind === 'class';
-      this.parseFunctionLike(parentId, isMethod, nameTok.value, start);
-      return true;
-    }
-    // Otherwise: variable or pointer declaration / assignment
-    this.pos = declNameIdx;
-    return this.parseVariableOrPointer(parentId, nameTok.value, start);
+    return this.limit;
   }
 
-  /** Find the declarator name: scan type prefix, return token index of `name` just before `(`. */
-  protected findDeclaratorName(p: number): number {
-    const typePrefixes = new Set([
-      ...(this.cfg.typePrefixes ?? []),
-      'const', 'static', 'public', 'private', 'protected', 'virtual', 'inline',
-      'extern', 'unsigned', 'signed', 'short', 'long', 'final', 'abstract',
-      'override', 'async', this.cfg.asyncKeyword ?? '', 'mut', 'pub', 'fn',
-      'struct', 'class', 'enum', 'interface',
-    ].filter(Boolean));
-    let i = p;
-    let lastNameIdx = -1; // index of the most recent type-prefix-non-prefixed name
-    let bracketDepth = 0; // track [ ... ] so array dimensions like [3] don't abort the scan
-    while (i < this.toks.length) {
-      const t = this.toks[i];
-      if (t.type === 'op') {
-        if (t.value === '(') return lastNameIdx >= 0 ? lastNameIdx : -1;
-        if (t.value === '[' || t.value === ']') {
-          bracketDepth += t.value === '[' ? 1 : -1;
-          i++;
-          continue;
-        }
-        if (t.value === ';' || t.value === '{' || t.value === '}' || t.value === '=' || t.value === ',') {
-          // This is a variable decl, not a function; the declarator name is the
-          // most recent name token we saw (not a bracket/operator that followed it).
-          return lastNameIdx;
-        }
-        // type punctuation allowed in prefix: * & :: [ ] < > .
-        if (!['*', '&', '::', '[', ']', '<', '>', '.', ':'].includes(t.value)) return -1;
-        i++;
-        continue;
-      }
+  /** Go's semicolon insertion rule. */
+  private endsStatement(t: Tok): boolean {
+    return t.type !== 'op' || [')', ']', '}', '++', '--'].includes(t.value);
+  }
+
+  /**
+   * Analyze a declaration head starting at `from`: the run of type/name tokens before
+   * `(`, `=`, `{`, `;` or `,`. `atoms` counts independent words, so `a.b` is one atom and
+   * `Foo x` is two.
+   */
+  protected readHead(from: number, end: number) {
+    let atoms = 0;
+    let nameIdx = -1;
+    let qualifier = '';
+    let i = from;
+    while (i < end) {
+      const t = this.tok(i);
       if (t.type === 'name') {
-        if (typePrefixes.has(t.value)) { i++; continue; }
-        // could be the declarator name
-        lastNameIdx = i;
-        // peek next significant
-        let j = i + 1;
-        while (j < this.toks.length && (this.toks[j].type !== 'op' && this.toks[j].type !== 'name')) j++;
-        const nx = this.toks[j];
-        if (nx && nx.type === 'op' && nx.value === '(') return i;
-        // name followed by :: is a qualified prefix, keep going
-        if (nx && nx.type === 'op' && nx.value === '::') { i = j + 1; continue; }
-        i++;
+        if (NON_DECL_WORDS.has(t.value)) return null;
+        if (t.value === 'operator') {
+          let k = i + 1;
+          while (k < end && !this.opAt(k, '(')) k++;
+          if (this.opAt(k, '(') && this.match[k] === k + 1) k += this.opAt(k + 2, '(') ? 2 : 0; // operator()
+          return { atoms: atoms + 1, nameIdx: i, end: k, name: this.text(i, k), qualifier };
+        }
+        const prev = this.tok(i - 1).value;
+        const joined = i > from && (prev === '.' || prev === '::');
+        if (joined) qualifier = prev === '::' && this.tok(i - 2).type === 'name' ? this.tok(i - 2).value : qualifier;
+        else { atoms++; qualifier = ''; }
+        nameIdx = i++;
         continue;
       }
-      // numbers (array dimensions / literal initializers), strings, chars only valid
-      // when nested inside a bracket group; otherwise this isn't a declaration.
-      if (t.type === 'number' || t.type === 'string' || t.type === 'char') {
-        if (bracketDepth > 0) { i++; continue; }
-        return -1;
+      const angle = this.skipAngles(i);
+      if (angle > 0) { i = angle; continue; }
+      if (t.type === 'op' && t.value === '[') { i = this.next(i); continue; }
+      if (t.type === 'op' && ['*', '&', '&&', '::', '.', '?', '~'].includes(t.value)) { i++; continue; }
+      break;
+    }
+    if (nameIdx < 0) return null;
+    const dtor = this.opAt(nameIdx - 1, '~') ? '~' : '';
+    return { atoms, nameIdx, end: i, name: dtor + this.tok(nameIdx).value, qualifier };
+  }
+
+  /** Function, variable, assignment or expression statement. */
+  protected parseStatement(parentId: string, scope: ScopeKind, start: number, mods: Set<string>): void {
+    const from = this.pos;
+    const head = this.readHead(from, this.limit);
+
+    if (head && this.opAt(head.end, '(') && !NON_CALL_WORDS.has(head.name) && !this.opAt(head.nameIdx - 1, '.')) {
+      const body = this.findBody(this.closeOf(head.end) + 1);
+      const hasBody = this.opAt(body, '{') || this.opAt(body, '=>');
+      const typed = head.atoms >= 2;
+      const isFn =
+        scope === 'class' ? true
+          : scope === 'file' || scope === 'namespace' ? hasBody || typed
+            : typed && hasBody && !this.assignsBefore(this.closeOf(head.end) + 1, body);
+      if (isFn) {
+        // `void Foo::bar() {}` belongs to Foo.
+        const owner = head.qualifier ? this.typeIndex.get(head.qualifier) : undefined;
+        this.parseFunctionAt(owner ?? parentId, head.name, head.end, start, scope === 'class' || !!head.qualifier, mods);
+        return;
       }
-      i++;
+      if (typed && !hasBody) { // `Foo x(3);` constructs a variable
+        const end = this.statementEnd(from);
+        this.addVariable(parentId, head.name, start, end, head.end, end, head.nameIdx);
+        this.finish(end);
+        return;
+      }
+    }
+
+    // Properties: `public int X { get; set; }`
+    if (scope === 'class' && head && head.atoms >= 2 && this.opAt(head.end, '{')) {
+      const close = this.closeOf(head.end);
+      const sym = this.emit('var', 'variable', head.name, start, close + 1, parentId, { metadata: { kind: 'property' } });
+      this.captureCalls(sym.id, head.end + 1, close);
+      this.pos = Math.min(this.limit, close + 1);
+      if (this.isOp('=')) this.pos = this.statementEnd(this.pos);
+      if (this.isOp(';')) this.pos++;
+      return;
+    }
+
+    const end = this.statementEnd(from);
+    const stop = head ? Math.min(head.end, end) : from;
+    const declares = !!head && head.atoms >= 2 && !this.opAt(head.nameIdx - 1, '.') && !this.opAt(head.nameIdx - 1, '::');
+
+    if (head && declares && (stop === end || [',', '=', ':=', ':', '=>'].some((o) => this.opAt(stop, o)))) {
+      this.splitCommas(from, end).forEach(([a, b], n) => {
+        const eq = this.findAssign(a, b);
+        const nameIdx = n === 0 ? head.nameIdx : this.lastName(a, eq < 0 ? b : eq);
+        if (nameIdx < 0) return;
+        this.addVariable(parentId, this.tok(nameIdx).value, n === 0 ? start : a, b, eq < 0 ? b : eq + 1, b, nameIdx, { ...(mods.size ? { modifiers: [...mods] } : {}) });
+      });
+      this.finish(end);
+      return;
+    }
+
+    this.parseAssignmentOrCalls(parentId, from, end);
+    this.finish(end);
+  }
+
+  protected finish(end: number): void {
+    this.pos = Math.max(this.pos, end);
+    if (this.isOp(';')) this.pos++;
+  }
+
+  private assignsBefore(from: number, to: number): boolean {
+    return this.findAssign(from, to) >= 0;
+  }
+
+  /** Top-level assignment operator within [from, to), or -1. */
+  protected findAssign(from: number, to: number): number {
+    for (let i = from; i < to; i = this.next(i)) {
+      const t = this.tok(i);
+      if (t.type === 'op' && ASSIGN_OPS.has(t.value)) return i;
     }
     return -1;
   }
 
-  protected parseFunctionLike(parentId: string, isMethod: boolean, name: string, start: Cursor): void {
-    const funcId = this.newId(isMethod ? 'method' : 'func');
-    // position at name token
-    const params = this.collectParams();
-    const range = this.range(start, this.cursor());
-    this.addSymbol({
-      id: funcId, kind: isMethod ? 'method' : 'function', name, range, parentId,
-      params, metadata: {},
-    });
-    this.addEdge(parentId, funcId, 'contains');
-    this.nameIndex.set(name, funcId);
-
-    // async detection: if previous token before type prefix was 'async' keyword
-    // (handled via metadata when needed)
-
-    // find body
-    // advance to '{' or ';'
-    while (!this.atEnd() && !this.isOp('{') && !this.isOp(';')) this.pos++;
-    if (this.isOp(';')) {
-      this.pos++; // forward declaration / prototype
-      return;
-    }
-    if (this.isOp('{')) {
-      const closeIdx = matchingBraceOffset(this.toks, this.pos);
-      this.pos++; // consume '{'
-      this.scopeStack.push(funcId);
-      this.parseScope(funcId, 'function');
-      this.pos = closeIdx + 1;
-      this.scopeStack.pop();
-    }
+  private lastName(from: number, to: number): number {
+    let at = -1;
+    for (let i = from; i < to; i = this.next(i)) if (this.tok(i).type === 'name') at = i;
+    return at;
   }
 
-  protected collectParams(): string[] {
-    // current token is '('
-    const params: string[] = [];
-    if (!this.isOp('(')) return params;
-    this.pos++; // (
-    let depth = 0;
-    let cur = '';
-    while (!this.atEnd()) {
-      const t = this.peek();
-      if (t.type === 'op' && t.value === '(') { depth++; if (depth > 1) cur += '('; this.pos++; continue; }
-      if (t.type === 'op' && t.value === ')') { if (depth > 0) { depth--; cur += ')'; this.pos++; continue; } else { this.pos++; break; } }
-      if (t.type === 'op' && t.value === ',') { if (depth === 0) { if (cur.trim()) params.push(cur.trim().split(/\s+/).pop() || cur.trim()); cur = ''; this.pos++; continue; } }
-      if (t.type === 'name') cur += t.value + ' ';
-      this.pos++;
-    }
-    if (cur.trim()) params.push(cur.trim().split(/\s+/).pop() || cur.trim());
-    return params;
-  }
-
-  protected parseVariableOrPointer(parentId: string, name: string, start: Cursor): boolean {
-    // determine if this is a pointer: `TYPE *name = &other` or `TYPE *name;`
-    let p = this.pos;
-    // check if there's a `*` immediately before name or name itself carries pointer
-    // We already positioned at the name token. Look back: is previous significant op '*'?
-    let back = p - 1;
-    while (back > 0 && this.toks[back].type !== 'op' && this.toks[back].type !== 'name') back--;
-    const isPointer = this.toks[back] && this.toks[back].type === 'op' && this.toks[back].value === '*';
-
-    // advance to '=' or ';' — skip any array-dimension / balanced brace initializer
-    let sawAssign = false;
-    let rhsTarget: string | null = null;
-    while (!this.atEnd() && !this.isOp(';') && !this.isOp('{') &&
-           !(this.cfg.statementTerminator === 'newline' && this.atLineEnd())) {
-      const t = this.peek();
-      if (t.type === 'op' && t.value === '=') {
-        sawAssign = true;
-        this.pos++;
-        // capture rhs; track balanced () and {} so `= {2,3,4}` / `= foo(a,b)` don't break scope.
-        let depth = 0;
-        let sawName = false;
-        while (!this.atEnd() && !this.isOp(';')) {
-          const r = this.peek();
-          if (r.type === 'op' && (r.value === '(' || r.value === '{')) depth++;
-          else if (r.type === 'op' && (r.value === ')' || r.value === '}')) {
-            depth--;
-            if (depth < 0) break;
-          }
-          if (depth === 0 && r.type === 'op' && r.value === '&') {
-            // address-of: &target
-            if (this.toks[this.pos + 1] && this.toks[this.pos + 1].type === 'name') {
-              rhsTarget = this.toks[this.pos + 1].value;
-            }
-          }
-          if (depth === 0 && !sawName && r.type === 'name') {
-            rhsTarget = r.value;
-            sawName = true;
-          }
-          this.pos++;
-        }
-        break;
+  /** `x += f(y)`, `a, b := g()`, or a bare expression such as `f(x)`. */
+  protected parseAssignmentOrCalls(parentId: string, from: number, end: number): void {
+    const eq = this.findAssign(from, end);
+    if (eq > from) {
+      const op = this.tok(eq).value;
+      for (const [a, b] of this.splitCommas(from, eq)) {
+        const name = this.text(a, b);
+        if (!name || name === '_') continue;
+        const sym = this.emit('var', 'variable', clip(name), from, end, parentId,
+          { metadata: { ...(op === ':=' ? {} : { op }), value: this.text(eq + 1, end) } });
+        this.varIndex.set(name, sym.id);
       }
-      this.pos++;
     }
-    // If the statement began with a brace initializer (unlikely here), skip it as a block.
-    if (this.isOp('{')) {
-      const close = matchingBraceOffset(this.toks, this.pos);
-      this.pos = close + 1;
-    }
-    const range = this.range(start, this.cursor());
+    this.captureCalls(parentId, from, end);
+  }
 
-    if (isPointer || sawAssign && rhsTarget) {
-      const pid = this.newId('ptr');
-      this.addSymbol({
-        id: pid, kind: 'pointer', name, range, parentId,
-        metadata: { target: rhsTarget, isPointer: isPointer },
+  /** Emit a variable / pointer / reference whose initializer is tokens [rhsFrom, rhsTo). */
+  protected addVariable(
+    parentId: string, name: string, from: number, to: number, rhsFrom: number, rhsTo: number, nameIdx: number,
+    metadata: Record<string, unknown> = {},
+  ): RawSymbol {
+    const isC = this.cfg.language === 'c' || this.cfg.language === 'cpp';
+    const sigil = isC ? this.tok(nameIdx - 1).value : '';
+    const kind: SymbolKind = sigil === '*' ? 'pointer' : sigil === '&' ? 'reference' : 'variable';
+    const sym = this.emit(kind === 'variable' ? 'var' : 'ptr', kind, name, from, to, parentId,
+      { metadata: { ...metadata, value: this.text(rhsFrom, rhsTo) } });
+    if (kind !== 'variable') {
+      let i = rhsFrom;
+      if (this.opAt(i, '&')) i++;
+      const t = this.tok(i);
+      if (i < rhsTo && t.type === 'name' && !this.opAt(i + 1, '(') && !NON_CALL_WORDS.has(t.value) && !['NULL', 'nullptr'].includes(t.value)) {
+        sym.metadata = { ...sym.metadata, target: t.value };
+        this.addEdge(sym.id, this.varIndex.get(t.value) ?? sym.id, 'pointer-to', t.value, 'high', `'${name}' refers to '${t.value}'`);
+      }
+    }
+    this.varIndex.set(name, sym.id);
+    this.captureCalls(parentId, rhsFrom, rhsTo);
+    return sym;
+  }
+
+  /* ----------------------------- calls ----------------------------- */
+
+  /**
+   * Record every call in tokens [from, to) as an `expression` child of `parentId`.
+   * `order` places header calls (an `if` test) before the statement they belong to.
+   */
+  protected captureCalls(parentId: string, from: number, to: number, initializers = false, order?: number): void {
+    const end = Math.min(to, this.limit);
+    for (let i = from; i < end; i++) {
+      const t = this.toks[i];
+      if (t.type !== 'name' || NON_CALL_WORDS.has(t.value) || t.value.startsWith('#')) continue;
+      let paren = i + 1;
+      let macro = false;
+      if (this.cfg.language === 'rust' && this.opAt(paren, '!') && ['(', '[', '{'].includes(this.tok(paren + 1).value)) {
+        macro = true;
+        paren++;
+      } else {
+        if (this.opAt(paren, '::') && this.opAt(paren + 1, '<')) paren++; // turbofish
+        const angle = this.skipAngles(paren);
+        if (angle > 0) paren = angle;
+      }
+      if (!macro && !this.opAt(paren, '(')) continue;
+
+      // Walk back over `a.b::c` to recover the receiver.
+      let s = i;
+      while (s - 2 >= from && ['.', '->', '::'].includes(this.toks[s - 1].value) && this.toks[s - 2].type === 'name') s -= 2;
+      const chained = s === i && ['.', '->', '::'].includes(this.tok(i - 1).value);
+      const before = this.tok(s - 1).value;
+      const isNew = before === 'new';
+      // `Foo bar(` inside an initializer list or lambda is still just a call; members are not.
+      if (initializers && !chained && !this.typeIndex.has(t.value) && s === i && [':', ','].includes(before)) continue;
+      const callee = (chained ? '?.' : '') + this.text(s, i + 1).replace(/->/g, '.').replace(/\s+/g, '') + (macro ? '!' : '');
+      const closing = Math.min(this.closeOf(paren) + 1, this.toks.length - 1);
+      const awaited = !!this.cfg.awaitKeyword &&
+        (before === this.cfg.awaitKeyword || (this.opAt(closing, '.') && this.tok(closing + 1).value === this.cfg.awaitKeyword));
+
+      const sym = this.emit('call', 'expression', `${callee}(...)`, s, closing, parentId, {
+        metadata: { callee, ...(isNew ? { isNew: true } : {}), ...(order !== undefined ? { order } : {}) },
       });
-      this.addEdge(parentId, pid, 'contains');
-      if (rhsTarget) {
-        // pointer-to edge: honest static relation
-        this.addEdge(pid, pid, 'pointer-to', rhsTarget, 'high', `Pointer '${name}' addresses '${rhsTarget}'`);
-      }
-    } else {
-      const vid = this.newId('var');
-      this.addSymbol({ id: vid, kind: 'variable', name, range, parentId, metadata: {} });
-      this.addEdge(parentId, vid, 'contains');
-      // capture rhs references (best-effort data flow)
-      if (sawAssign && rhsTarget && rhsTarget !== name) {
-        this.addEdge(vid, vid, 'data-flow', rhsTarget, 'medium');
-      }
+      if (awaited) this.addEdge(parentId, sym.id, 'await', callee, 'medium', `Awaits '${callee}'`);
     }
-    if (this.isOp(';')) this.pos++;
-    return true;
-  }
-
-  protected parseExpressionStatement(parentId: string): boolean {
-    // gather calls: `name(` within the statement
-    const start = this.cursor();
-    const startIdx = this.pos;
-    const calls: PendingCall[] = [];
-    let prevWasAwait = false;
-    let depth = 0;
-    let cur = '';
-    while (!this.atEnd()) {
-      const t = this.peek();
-      if (t.type === 'op' && t.value === '{') {
-        // a brace initializer — consume the whole balanced block, don't terminate
-        const close = matchingBraceOffset(this.toks, this.pos);
-        this.pos = close + 1;
-        continue;
-      }
-      if (t.type === 'op' && t.value === '}') { if (depth > 0) depth--; else break; }
-      if (depth === 0 && t.type === 'op' && t.value === ';') { this.pos++; break; }
-      if (depth === 0 && this.cfg.statementTerminator === 'newline' && this.pos > startIdx && this.atLineEnd()) { this.pos++; break; }
-      if (t.type === 'name') {
-        const isAwait = t.value === this.cfg.awaitKeyword;
-        // look ahead for '('
-        let j = this.pos + 1;
-        while (j < this.toks.length && this.toks[j].type !== 'op' && this.toks[j].type !== 'name') j++;
-        const nx = this.toks[j];
-        if (nx && nx.type === 'op' && nx.value === '(') {
-          calls.push({
-            callee: t.value,
-            range: this.range(start, this.cursor()),
-            await: prevWasAwait || isAwait,
-          });
-        } else if (isAwait) {
-          // `await X` where X is not immediately called — carry the await to the next
-          // call in this statement (e.g. `await Task.Delay(10)` → Delay is awaited).
-          prevWasAwait = true;
-        } else if (t.value !== this.cfg.awaitKeyword) {
-          // a non-await identifier that isn't a call breaks the await chain
-          // (unless it's a member access like `Task` in `Task.Delay`).
-          if (!nx || nx.value !== '.') prevWasAwait = false;
-        }
-      }
-      this.pos++;
-    }
-    for (const c of calls) {
-      const id = this.newId('call');
-      this.addSymbol({
-        id, kind: 'expression', name: `${c.callee}(...)`, range: c.range, parentId,
-        metadata: { callee: c.callee },
-      });
-      this.addEdge(parentId, id, 'contains');
-      // await edge
-      if (c.await) {
-        this.addEdge(parentId, id, 'await', c.callee, 'medium', `Awaits '${c.callee}'`);
-      }
-    }
-    return true;
   }
 
   /* ----------------------------- control flow ----------------------------- */
 
-  protected parseIf(parentId: string): void {
-    const start = this.cursor();
+  /**
+   * Read a control-flow header at the cursor: `( … )`, or everything up to the `{` for
+   * languages without parentheses. Leaves the cursor at the body.
+   */
+  protected readHeader(): { from: number; to: number; text: string } {
+    let from = this.pos;
+    let to: number;
+    const parenless = !!this.cfg.functionKeyword;
+    if (this.isOp('(') && !parenless) {
+      to = this.closeOf(this.pos);
+      from++;
+      this.pos = Math.min(this.limit, to + 1);
+    } else {
+      to = from;
+      while (to < this.limit && !this.opAt(to, '{')) to = this.next(to);
+      this.pos = to;
+    }
+    return { from, to, text: this.text(from, to) };
+  }
+
+  protected parseIf(parentId: string, start = this.pos, isElseIf = false): RawSymbol {
     this.pos++; // if
-    const condTok = this.peek();
-    let endTok = condTok;
-    // consume until ')' of condition, then '{'
-    let depth = 0;
-    while (!this.atEnd() && !this.isOp('{') && !this.isOp(';')) {
-      const t = this.peek();
-      if (t.type === 'op' && t.value === '(') depth++;
-      else if (t.type === 'op' && t.value === ')') { depth--; if (depth < 0) break; }
-      endTok = t;
+    if (this.isKw('constexpr')) this.pos++;
+    const h = this.readHeader();
+    const span = this.span(start, this.pos);
+    const info: ConditionInfo = { conditionKind: isElseIf ? 'else-if' : 'if', test: h.text, trueRange: span, falseRange: span };
+    const sym = this.emit('cond', 'condition', `${isElseIf ? 'else if' : 'if'} (${clip(h.text)})`, start, this.pos, parentId, { condition: info });
+    this.captureCalls(parentId, h.from, h.to, false, span.start - 0.5);
+    info.trueRange = this.parseBody(sym.id);
+    if (this.isKw(this.cfg.elseKeyword)) {
       this.pos++;
+      const from = this.pos;
+      if (this.isKw(this.cfg.ifKeyword)) this.parseIf(sym.id, from, true);
+      else {
+        // `else { … }` is its own block, matching the Python parser.
+        const elseInfo: ConditionInfo = { conditionKind: 'else-if', test: '' };
+        const at = from - 1;
+        const branch = this.emit('cond', 'condition', 'else', at, from, sym.id, { condition: elseInfo });
+        elseInfo.trueRange = this.parseBody(branch.id);
+        this.close(branch, at);
+      }
+      info.falseRange = this.span(from - 1, Math.max(from + 1, this.pos));
     }
-    const test = sliceText(this.src, condTok.offset, endTok.offset);
-    const range = this.range(start, this.cursor());
-    const condId = this.newId('cond');
-    const info: ConditionInfo = { conditionKind: 'if', test, trueRange: range, falseRange: range };
-    this.addSymbol({ id: condId, kind: 'condition', name: `if ${test.slice(0, 40)}`, range, parentId, condition: info, metadata: {} });
-    this.addEdge(parentId, condId, 'contains');
-    if (this.isOp('{')) {
-      const closeIdx = matchingBraceOffset(this.toks, this.pos);
-      this.pos++;
-      this.scopeStack.push(condId);
-      this.parseScope(condId, 'block');
-      this.pos = closeIdx + 1;
-      this.scopeStack.pop();
-    }
-    // else / else if
-    this.parseElseChain(condId);
+    this.close(sym, start);
+    return sym;
   }
 
-  protected parseElseChain(prevId: string): void {
-    while (this.matchesKeyword(this.cfg.elseKeyword)) {
-      const start = this.cursor();
-      this.pos++; // else
-      let kind: 'else-if' | 'if' = 'if';
-      let test = '';
-      let condTok = start;
-      if (this.matchesKeyword(this.cfg.ifKeyword)) {
-        this.pos++; // if
-        kind = 'else-if';
-        condTok = this.peek();
-        let endTok = condTok;
-        let depth = 0;
-        while (!this.atEnd() && !this.isOp('{') && !this.isOp(';')) {
-          const t = this.peek();
-          if (t.type === 'op' && t.value === '(') depth++;
-          else if (t.type === 'op' && t.value === ')') { depth--; if (depth < 0) break; }
-          endTok = t;
-          this.pos++;
-        }
-        test = sliceText(this.src, condTok.offset, endTok.offset);
-      }
-      const range = this.range(start, this.cursor());
-      const id = this.newId('cond');
-      this.addSymbol({
-        id, kind: 'condition', name: kind === 'else-if' ? `else if ${test.slice(0, 40)}` : 'else',
-        range, parentId: prevId,
-        condition: { conditionKind: kind, test, trueRange: range, falseRange: range },
-        metadata: {},
-      });
-      this.addEdge(prevId, id, 'contains');
-      if (this.isOp('{')) {
-        const closeIdx = matchingBraceOffset(this.toks, this.pos);
-        this.pos++;
-        this.scopeStack.push(id);
-        this.parseScope(id, 'block');
-        this.pos = closeIdx + 1;
-        this.scopeStack.pop();
-      }
-      prevId = id;
+  protected emitLoop(parentId: string, start: number, name: string, loop: Omit<LoopInfo, 'bodyRange'>, h?: { from: number; to: number }): void {
+    const info: LoopInfo = { ...loop, bodyRange: this.span(start, this.pos) };
+    const sym = this.emit('loop', 'loop', name, start, this.pos, parentId, { loop: info });
+    if (h) this.captureCalls(parentId, h.from, h.to, false, sym.range.start - 0.5);
+    info.bodyRange = this.parseBody(sym.id);
+    this.close(sym, start);
+  }
+
+  protected parseFor(parentId: string): void {
+    const start = this.pos;
+    const kw = this.peek().value;
+    this.pos++;
+    const h = this.readHeader();
+    const parts: [number, number][] = [];
+    let s = h.from;
+    let each = -1;
+    for (let i = h.from; i < h.to; i = this.next(i)) {
+      const t = this.tok(i);
+      if (t.type === 'op' && t.value === ';') { parts.push([s, i]); s = i + 1; }
+      else if (each < 0 && ((t.type === 'op' && t.value === ':') || (t.type === 'name' && (t.value === 'in' || t.value === 'range')))) each = i;
+    }
+    parts.push([s, h.to]);
+
+    if (parts.length > 1) {
+      const [init, condition, update] = parts.map(([a, b]) => this.text(a, b));
+      this.emitLoop(parentId, start, `for (${clip([init, condition, update ?? ''].join('; '))})`,
+        { loopKind: 'for', init, condition, update: update ?? '' }, h);
+    } else if (each >= 0) {
+      const iterable = this.text(each + 1, h.to);
+      this.emitLoop(parentId, start, `${kw} (${clip(h.text)})`, { loopKind: 'for-of', iterable, condition: iterable }, h);
+    } else {
+      // Go's `for cond {` and `for {`.
+      this.emitLoop(parentId, start, h.text ? `for (${clip(h.text)})` : 'for (forever)', { loopKind: 'while', condition: h.text || 'true' }, h);
     }
   }
 
-  protected parseLoop(parentId: string, kind: 'for' | 'while'): void {
-    const start = this.cursor();
-    this.pos++; // for / while
-    const t0 = this.peek();
-    let endTok = t0;
-    let depth = 0;
-    while (!this.atEnd() && !this.isOp('{') && !this.isOp(';') && !(kind === 'for' && this.isOp(')'))) {
-      const t = this.peek();
-      if (t.type === 'op' && t.value === '(') depth++;
-      else if (t.type === 'op' && t.value === ')') { depth--; if (depth < 0) break; }
-      endTok = t;
-      this.pos++;
-    }
-    const header = sliceText(this.src, t0.offset, endTok.offset);
-    const range = this.range(start, this.cursor());
-    const id = this.newId('loop');
-    const loopInfo: LoopInfo = {
-      loopKind: kind,
-      condition: header,
-      bodyRange: range,
-    };
-    this.addSymbol({ id, kind: 'loop', name: `${kind} ${header.slice(0, 40)}`, range, parentId, loop: loopInfo, metadata: {} });
-    this.addEdge(parentId, id, 'contains');
-    if (this.isOp('{')) {
-      const closeIdx = matchingBraceOffset(this.toks, this.pos);
-      this.pos++;
-      this.scopeStack.push(id);
-      this.parseScope(id, 'block');
-      this.pos = closeIdx + 1;
-      this.scopeStack.pop();
-    }
+  protected parseWhile(parentId: string): void {
+    const start = this.pos;
+    this.pos++;
+    const h = this.readHeader();
+    this.emitLoop(parentId, start, `while (${clip(h.text)})`, { loopKind: 'while', condition: h.text }, h);
   }
 
   protected parseDoWhile(parentId: string): void {
-    const start = this.cursor();
-    this.pos++; // do
-    const range = this.range(start, this.cursor());
-    const id = this.newId('loop');
-    this.addSymbol({ id, kind: 'loop', name: 'do-while', range, parentId, loop: { loopKind: 'do-while', bodyRange: range }, metadata: {} });
-    this.addEdge(parentId, id, 'contains');
-    if (this.isOp('{')) {
-      const closeIdx = matchingBraceOffset(this.toks, this.pos);
-      this.pos++;
-      this.scopeStack.push(id);
-      this.parseScope(id, 'block');
-      this.pos = closeIdx + 1;
-      this.scopeStack.pop();
+    const start = this.pos;
+    this.pos++; // do / loop
+    if (this.cfg.doKeyword !== 'do') { // Rust `loop { … }`
+      this.emitLoop(parentId, start, 'loop (forever)', { loopKind: 'while', condition: 'true' });
+      return;
     }
-    // consume trailing while(...) ;
-    while (!this.atEnd() && !this.isOp(';')) this.pos++;
+    const info: LoopInfo = { loopKind: 'do-while', bodyRange: this.span(start, this.pos) };
+    const sym = this.emit('loop', 'loop', 'do-while', start, this.pos, parentId, { loop: info });
+    info.bodyRange = this.parseBody(sym.id);
+    if (this.isKw(this.cfg.whileKeyword)) {
+      this.pos++;
+      const h = this.readHeader();
+      info.condition = h.text;
+      sym.name = `do-while (${clip(h.text)})`;
+      this.captureCalls(sym.id, h.from, h.to);
+      info.bodyRange = this.span(start, this.pos);
+    }
+    this.close(sym, start);
     if (this.isOp(';')) this.pos++;
   }
 
   protected parseSwitch(parentId: string): void {
-    const start = this.cursor();
-    this.pos++; // switch
-    const t0 = this.peek();
-    let endTok = t0;
-    let depth = 0;
-    while (!this.atEnd() && !this.isOp('{')) {
-      const t = this.peek();
-      if (t.type === 'op' && t.value === '(') depth++;
-      else if (t.type === 'op' && t.value === ')') { depth--; if (depth < 0) break; }
-      endTok = t;
-      this.pos++;
-    }
-    const disc = sliceText(this.src, t0.offset, endTok.offset);
-    const range = this.range(start, this.cursor());
-    const id = this.newId('cond');
-    this.addSymbol({ id, kind: 'condition', name: `switch ${disc.slice(0, 30)}`, range, parentId, condition: { conditionKind: 'switch-case', test: disc }, metadata: {} });
-    this.addEdge(parentId, id, 'contains');
+    const start = this.pos;
+    const kw = this.peek().value;
+    this.pos++;
+    const h = this.readHeader();
+    const sym = this.emit('switch', 'condition', h.text ? `${kw} (${clip(h.text)})` : kw, start, this.pos, parentId,
+      { condition: { conditionKind: 'switch-case', test: h.text } });
+    this.captureCalls(parentId, h.from, h.to, false, sym.range.start - 0.5);
     if (this.isOp('{')) {
-      const closeIdx = matchingBraceOffset(this.toks, this.pos);
+      const close = this.closeOf(this.pos);
       this.pos++;
-      this.scopeStack.push(id);
-      this.parseScope(id, 'block');
-      this.pos = closeIdx + 1;
-      this.scopeStack.pop();
+      this.within(close, () => {
+        while (!this.atEnd()) {
+          if (!this.isCaseLabel(this.pos)) { this.pos = this.next(this.pos); continue; }
+          const at = this.pos;
+          let colon = at + 1;
+          while (colon < this.limit && !['->', '=>', ':'].some((o) => this.opAt(colon, o))) colon = this.next(colon);
+          const isDefault = this.peek().value === 'default';
+          const label = isDefault ? 'default' : this.text(at + 1, colon);
+          let end = colon + 1;
+          while (end < this.limit && !this.isCaseLabel(end)) end = this.next(end);
+          this.parseArm(sym.id, isDefault ? 'default' : `case ${clip(label)}`, label, at, colon + 1, end);
+        }
+      });
+      this.pos = Math.min(this.limit, close + 1);
     }
+    this.close(sym, start);
   }
 
+  private isCaseLabel(i: number): boolean {
+    const t = this.tok(i);
+    if (t.type !== 'name') return false;
+    return t.value === 'case' || (t.value === 'default' && [':', '->', '=>'].some((o) => this.opAt(i + 1, o)));
+  }
+
+  /** One `case` / match arm: a condition whose body is tokens [bodyFrom, end). */
+  protected parseArm(parentId: string, name: string, test: string, from: number, bodyFrom: number, end: number): void {
+    const range = this.span(Math.min(bodyFrom, end), Math.max(bodyFrom, end));
+    const arm = this.emit('case', 'condition', name, from, end, parentId,
+      { condition: { conditionKind: 'switch-case', test, trueRange: range } });
+    this.pos = bodyFrom;
+    this.within(end, () => this.parseScope(arm.id, 'block'));
+    this.pos = end;
+  }
+
+  /** Rust `match x { pattern => arm, … }`. */
   protected parseMatch(parentId: string): void {
-    // Rust match is switch-like
-    const start = this.cursor();
-    this.pos++; // match
-    const t0 = this.peek();
-    let endTok = t0;
-    let depth = 0;
-    while (!this.atEnd() && !this.isOp('{')) {
-      const t = this.peek();
-      if (t.type === 'op' && t.value === '(') depth++;
-      else if (t.type === 'op' && t.value === ')') { depth--; if (depth < 0) break; }
-      endTok = t;
-      this.pos++;
-    }
-    const disc = sliceText(this.src, t0.offset, endTok.offset);
-    const range = this.range(start, this.cursor());
-    const id = this.newId('cond');
-    this.addSymbol({ id, kind: 'condition', name: `match ${disc.slice(0, 30)}`, range, parentId, condition: { conditionKind: 'switch-case', test: disc }, metadata: {} });
-    this.addEdge(parentId, id, 'contains');
+    const start = this.pos;
+    this.pos++;
+    const h = this.readHeader();
+    const sym = this.emit('switch', 'condition', `match (${clip(h.text)})`, start, this.pos, parentId,
+      { condition: { conditionKind: 'switch-case', test: h.text } });
+    this.captureCalls(parentId, h.from, h.to, false, sym.range.start - 0.5);
     if (this.isOp('{')) {
-      const closeIdx = matchingBraceOffset(this.toks, this.pos);
+      const close = this.closeOf(this.pos);
       this.pos++;
-      this.scopeStack.push(id);
-      this.parseScope(id, 'block');
-      this.pos = closeIdx + 1;
-      this.scopeStack.pop();
+      this.within(close, () => {
+        while (!this.atEnd()) {
+          const at = this.pos;
+          let arrow = at;
+          while (arrow < this.limit && !this.opAt(arrow, '=>')) arrow = this.next(arrow);
+          if (arrow >= this.limit) { this.pos = this.limit; break; }
+          let end = arrow + 1;
+          if (this.opAt(end, '{')) end = this.next(end);
+          else while (end < this.limit && !this.opAt(end, ',')) end = this.next(end);
+          const pattern = this.text(at, arrow);
+          this.parseArm(sym.id, `case ${clip(pattern)}`, pattern, at, arrow + 1, end);
+          if (this.isOp(',')) this.pos++;
+        }
+      });
+      this.pos = Math.min(this.limit, close + 1);
     }
+    this.close(sym, start);
+    if (this.isOp(';')) this.pos++;
   }
 
   protected parseReturn(parentId: string): void {
-    const start = this.cursor();
-    this.pos++; // return
-    let endTok = start;
-    while (!this.atEnd() && !this.isOp(';') && !this.isOp('{')) { endTok = this.peek(); this.pos++; }
-    const expr = sliceText(this.src, start.offset, endTok.offset).replace(/^return/, '').trim();
-    const range = this.range(start, this.cursor());
-    const id = this.newId('ret');
-    this.addSymbol({ id, kind: 'return', name: `return ${expr.slice(0, 40)}`, range, parentId, metadata: { expression: expr } });
-    this.addEdge(parentId, id, 'contains');
-    if (this.isOp(';')) this.pos++;
+    this.emitExit(parentId, 'ret', 'return', 'return');
   }
 
   protected parseThrow(parentId: string): void {
-    const start = this.cursor();
-    this.pos++; // throw
-    let endTok = start;
-    while (!this.atEnd() && !this.isOp(';') && !this.isOp('{')) { endTok = this.peek(); this.pos++; }
-    const expr = sliceText(this.src, start.offset, endTok.offset).replace(/^(throw|raise)/, '').trim();
-    const range = this.range(start, this.cursor());
-    const id = this.newId('throw');
-    this.addSymbol({ id, kind: 'throw', name: `${this.cfg.throwKeyword ?? 'throw'} ${expr.slice(0, 40)}`, range, parentId, metadata: { expression: expr } });
-    this.addEdge(parentId, id, 'contains');
-    if (this.isOp(';')) this.pos++;
+    this.emitExit(parentId, 'throw', 'throw', this.cfg.throwKeyword ?? 'throw');
+  }
+
+  private emitExit(parentId: string, tag: string, kind: 'return' | 'throw', word: string): void {
+    const start = this.pos;
+    const end = Math.max(start + 1, this.statementEnd(start));
+    const expression = this.text(start + 1, end);
+    const sym = this.emit(tag, kind, `${word} ${clip(expression)}`.trim(), start, end, parentId, { metadata: { expression } });
+    this.captureCalls(sym.id, start + 1, end);
+    this.finish(end);
   }
 
   protected parseTry(parentId: string): void {
-    const start = this.cursor();
-    this.pos++; // try
-    const range = this.range(start, this.cursor());
-    const id = this.newId('try');
-    this.addSymbol({ id, kind: 'try', name: 'try', range, parentId, metadata: {} });
-    this.addEdge(parentId, id, 'contains');
-    if (this.isOp('{')) {
-      const closeIdx = matchingBraceOffset(this.toks, this.pos);
+    const c = this.cfg;
+    const start = this.pos;
+    this.pos++;
+    const sym = this.emit('try', 'try', 'try', start, this.pos, parentId);
+    if (this.isOp('(')) { // Java try-with-resources
+      const close = this.closeOf(this.pos);
+      this.captureCalls(sym.id, this.pos + 1, close);
+      this.pos = Math.min(this.limit, close + 1);
+    }
+    if (this.isOp('{')) this.parseBlock(sym.id, 'block');
+    while (this.isKw(c.catchKeyword) || this.isKw(c.finallyKeyword)) {
+      const at = this.pos;
+      const variant = this.isKw(c.catchKeyword) ? 'catch' : 'finally';
       this.pos++;
-      this.scopeStack.push(id);
-      this.parseScope(id, 'block');
-      this.pos = closeIdx + 1;
-      this.scopeStack.pop();
-    }
-    // catch / finally / except
-    while (this.atEnd() === false) {
-      if (this.matchesKeyword(this.cfg.catchKeyword)) {
-        const s = this.cursor();
-        this.pos++;
-        // optional ( Exception e )
-        if (this.isOp('(')) { let d = 0; while (!this.atEnd()) { const t = this.peek(); if (t.type === 'op' && t.value === '(') d++; else if (t.type === 'op' && t.value === ')') { d--; this.pos++; if (d === 0) break; } else this.pos++; } }
-        const cid = this.newId('catch');
-        this.addSymbol({ id: cid, kind: 'try', name: `catch`, range: this.range(s, this.cursor()), parentId: id, metadata: { variant: 'catch' } });
-        this.addEdge(id, cid, 'contains');
-        if (this.isOp('{')) {
-          const ci = matchingBraceOffset(this.toks, this.pos);
-          this.pos++;
-          this.scopeStack.push(cid);
-          this.parseScope(cid, 'block');
-          this.pos = ci + 1;
-          this.scopeStack.pop();
-        }
-        continue;
+      let label: string = variant;
+      if (this.isOp('(')) {
+        const close = this.closeOf(this.pos);
+        label = `catch (${clip(this.text(this.pos + 1, close))})`;
+        this.pos = Math.min(this.limit, close + 1);
       }
-      if (this.matchesKeyword(this.cfg.finallyKeyword)) {
-        const s = this.cursor();
-        this.pos++;
-        const fid = this.newId('finally');
-        this.addSymbol({ id: fid, kind: 'try', name: 'finally', range: this.range(s, this.cursor()), parentId: id, metadata: { variant: 'finally' } });
-        this.addEdge(id, fid, 'contains');
-        if (this.isOp('{')) {
-          const fi = matchingBraceOffset(this.toks, this.pos);
-          this.pos++;
-          this.scopeStack.push(fid);
-          this.parseScope(fid, 'block');
-          this.pos = fi + 1;
-          this.scopeStack.pop();
-        }
-        continue;
-      }
-      break;
+      while (!this.atEnd() && !this.isOp('{')) this.pos = this.next(this.pos); // C# `when (…)`
+      const handler = this.emit(variant, 'try', label, at, this.pos, sym.id, { metadata: { variant } });
+      if (this.isOp('{')) this.parseBlock(handler.id, 'block');
+      this.close(handler, at);
     }
-  }
-
-  /* ----------------------------- language hooks ----------------------------- */
-
-  /**
-   * Override in subclasses to handle idioms with no common form. Return true if the
-   * current token was consumed. Default: nothing.
-   */
-  protected visitSpecial(_parentId: string, _scopeKind: string): boolean {
-    return false;
-  }
-
-  protected cursor(): Cursor {
-    const t = this.peek();
-    return { offset: t.offset, line: t.line, col: t.col };
+    this.close(sym, start);
   }
 }
 
-/** Build a SourceParser from a CLikeConfig. */
-export function makeCLikeParser(cfg: CLikeConfig): SourceParser {
-  const parser = new CLikeParser(cfg);
+/** Wrap a parser factory so a crash becomes a diagnostic instead of an exception. */
+export function toSourceParser(language: LanguageId, create: () => CLikeParser): SourceParser {
   return {
-    language: cfg.language,
+    language,
     parse(source: string, filePath: string): ParserResult {
       try {
-        return parser.parse(source, filePath);
+        return create().parse(source, filePath);
       } catch (e) {
         return {
           symbols: [],
@@ -1219,4 +1196,9 @@ export function makeCLikeParser(cfg: CLikeConfig): SourceParser {
       }
     },
   };
+}
+
+/** Build a SourceParser from a CLikeConfig. */
+export function makeCLikeParser(cfg: CLikeConfig): SourceParser {
+  return toSourceParser(cfg.language, () => new CLikeParser(cfg));
 }

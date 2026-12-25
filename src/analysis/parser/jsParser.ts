@@ -12,6 +12,12 @@ import { buildLineMap, offsetToLine, offsetToColumn, rangeFromOffsets } from '@/
 /*  Helpers                                                           */
 /* ------------------------------------------------------------------ */
 
+/** Babel appends "(line:column)" to its messages; report the line separately. */
+function describeError(e: unknown): { message: string; line?: number } {
+  const { message, loc } = (e ?? {}) as { message?: string; loc?: { line: number } };
+  return { message: (message ?? String(e)).replace(/\s*\(\d+:\d+\)$/, ''), line: loc?.line };
+}
+
 function preciseLocToRange(source: string, lineStarts: number[], node: { start: number; end: number }): SourceRange {
   return {
     start: node.start,
@@ -59,14 +65,14 @@ class JsWalker {
     try {
       ast = parse(source, {
         sourceType: 'unambiguous',
-        plugins: ['typescript', 'jsx', 'decorators-legacy', 'classProperties', 'classPrivateProperties', 'classPrivateMethods', 'optionalChaining', 'nullishCoalescingOperator', 'dynamicImport', 'importMeta', 'topLevelAwait'],
+        // JSX is off for plain .ts, where `<T>(x) => …` and `<T>x` are type syntax.
+        plugins: ['typescript', ...(/\.[mc]?ts$/i.test(filePath) ? [] : ['jsx' as const]), 'decorators-legacy', 'classProperties', 'classPrivateProperties', 'classPrivateMethods', 'optionalChaining', 'nullishCoalescingOperator', 'dynamicImport', 'importMeta', 'topLevelAwait'],
         allowReturnOutsideFunction: true,
         allowSuperOutsideMethod: true,
         errorRecovery: true,
       });
     } catch (e: unknown) {
-      const msg = e instanceof Error ? e.message : String(e);
-      return { symbols: [], edges: [], diagnostics: [{ level: 'error', message: msg }] };
+      return { symbols: [], edges: [], diagnostics: [{ level: 'error', ...describeError(e) }] };
     }
 
     // File node
@@ -87,7 +93,11 @@ class JsWalker {
       this.visitNode(stmt, fileId);
     }
 
-    return { symbols: this.symbols, edges: this.edges, diagnostics: [] };
+    const diagnostics = (ast.errors ?? []).slice(0, 5).map((e) => ({
+      level: 'warning' as const,
+      ...describeError(e),
+    }));
+    return { symbols: this.symbols, edges: this.edges, diagnostics };
   }
 
   private newId(tag = 'n'): string {
@@ -129,6 +139,15 @@ class JsWalker {
       case 'ClassDeclaration':
       case 'ClassExpression':
         this.visitClass(node as any, parentId);
+        break;
+      case 'TSInterfaceDeclaration':
+      case 'TSEnumDeclaration':
+      case 'TSTypeAliasDeclaration':
+      case 'TSModuleDeclaration':
+        this.visitTypeDecl(node as any, parentId);
+        break;
+      case 'LabeledStatement':
+        this.visitNode((node as any).body, parentId);
         break;
       case 'VariableDeclaration':
         this.visitVarDecl(node as any, parentId);
@@ -179,18 +198,12 @@ class JsWalker {
 
   /* ---------- Function ---------- */
 
-  private visitFunction(node: any, parentId: string): void {
-    const name = node.id?.name ?? (node.type === 'ArrowFunctionExpression' ? '(arrow)' : '(anon)');
+  private visitFunction(node: any, parentId: string, givenName?: string, rangeNode: any = node): void {
+    const name = givenName ?? node.id?.name ?? (node.type === 'ArrowFunctionExpression' ? '(arrow)' : '(anon)');
     const symId = this.newId('func');
-    const range = this.r(node);
+    const range = this.r(rangeNode);
 
-    const params: string[] = [];
-    for (const p of node.params) {
-      if (p.type === 'Identifier') params.push(p.name);
-      else if (p.type === 'AssignmentPattern' && p.left?.type === 'Identifier') params.push(p.left.name);
-      else if (p.type === 'RestElement' && p.argument?.type === 'Identifier') params.push(p.argument.name);
-      else params.push('...');
-    }
+    const params = this.paramNames(node.params);
 
     this.addSymbol({
       id: symId,
@@ -203,16 +216,33 @@ class JsWalker {
     });
     this.addEdge(parentId, symId, 'contains');
     this.scopeStack.push(symId);
-    this.visitBody(node.body, symId);
+    this.visitFunctionBody(node.body, symId);
     this.scopeStack.pop();
+  }
+
+  /** A block body, or the implicit return of `x => expr`. */
+  private visitFunctionBody(body: any, parentId: string): void {
+    if (!body) return;
+    if (body.type === 'BlockStatement') this.visitBody(body, parentId);
+    else this.addReturn(body, body, parentId);
+  }
+
+  private paramNames(params: any[] = []): string[] {
+    return params.map((raw) => {
+      const p = raw.type === 'TSParameterProperty' ? raw.parameter : raw;
+      if (p.type === 'Identifier') return p.name;
+      if (p.type === 'AssignmentPattern' && p.left?.type === 'Identifier') return p.left.name;
+      if (p.type === 'RestElement' && p.argument?.type === 'Identifier') return p.argument.name;
+      return '...';
+    });
   }
 
   /* ---------- Class ---------- */
 
-  private visitClass(node: any, parentId: string): void {
+  private visitClass(node: any, parentId: string, givenName?: string): void {
     const symId = this.newId('cls');
     const range = this.r(node);
-    const name = node.id?.name ?? '(anonymous class)';
+    const name = node.id?.name ?? givenName ?? '(anonymous class)';
 
     this.addSymbol({
       id: symId,
@@ -226,39 +256,61 @@ class JsWalker {
     this.addEdge(parentId, symId, 'contains');
     this.scopeStack.push(symId);
 
-    for (const member of (node.body?.body ?? [])) {
-      if (member.type === 'ClassMethod' || member.type === 'ClassProperty') {
-        const mName = member.key?.name ?? '(computed)';
-        const mId = this.newId('method');
-        const mRange = this.r(member);
-        const params: string[] = [];
-        for (const p of member.params ?? []) {
-          if (p.type === 'Identifier') params.push(p.name);
-          else if (p.type === 'AssignmentPattern' && p.left?.type === 'Identifier') params.push(p.left.name);
-          else if (p.type === 'RestElement' && p.argument?.type === 'Identifier') params.push(p.argument.name);
-          else params.push('...');
-        }
-        this.addSymbol({
-          id: mId,
-          kind: 'method',
-          name: mName,
-          range: mRange,
-          parentId: symId,
-          params,
-          metadata: {},
-        });
-        this.addEdge(symId, mId, 'contains');
+    const superName = node.superClass?.name ?? node.superClass?.property?.name;
+    if (superName) this.addEdge(symId, symId, 'inherits', superName);
+    for (const impl of node.implements ?? []) {
+      const iface = impl.expression?.name ?? impl.id?.name;
+      if (iface) this.addEdge(symId, symId, 'implements', iface);
+    }
 
-        this.scopeStack.push(mId);
-        // ClassMethod bodies are a BlockStatement; ClassProperty arrow/function
-        // values wrap theirs in .value.body.
-        const body = member.type === 'ClassMethod' ? member.body : member.value?.body;
-        this.visitBody(body, mId);
-        this.scopeStack.pop();
+    for (const member of node.body?.body ?? []) {
+      const isMethod = member.type === 'ClassMethod' || member.type === 'ClassPrivateMethod';
+      const isField = member.type === 'ClassProperty' || member.type === 'ClassPrivateProperty' || member.type === 'ClassAccessorProperty';
+      if (!isMethod && !isField) continue;
+      const key = member.key;
+      const mName = key?.type === 'PrivateName' ? `#${key.id?.name}` : (key?.name ?? (key?.value != null ? String(key.value) : '(computed)'));
+      const fn = isMethod ? member : isFunctionNode(member.value) ? member.value : null;
+      if (!fn) {
+        // A plain field is state, not behavior.
+        const fieldId = this.newId('var');
+        this.addSymbol({ id: fieldId, kind: 'variable', name: mName, range: this.r(member), parentId: symId, metadata: { kind: 'field' } });
+        this.addEdge(symId, fieldId, 'contains');
+        if (member.value) this.visitExpr(member.value, fieldId);
+        continue;
       }
+      const mId = this.newId('method');
+      this.addSymbol({
+        id: mId,
+        kind: 'method',
+        name: mName,
+        range: this.r(member),
+        parentId: symId,
+        params: this.paramNames(fn.params),
+        metadata: fn.async ? { async: true } : {},
+      });
+      this.addEdge(symId, mId, 'contains');
+      this.scopeStack.push(mId);
+      this.visitFunctionBody(fn.body, mId);
+      this.scopeStack.pop();
     }
 
     this.scopeStack.pop();
+  }
+
+  /* ---------- TypeScript declarations ---------- */
+
+  private visitTypeDecl(node: any, parentId: string): void {
+    const kind = ({
+      TSInterfaceDeclaration: 'interface', TSEnumDeclaration: 'enum', TSTypeAliasDeclaration: 'type', TSModuleDeclaration: 'module',
+    } as const)[node.type as 'TSInterfaceDeclaration'];
+    const id = this.newId(kind);
+    this.addSymbol({ id, kind, name: node.id?.name ?? node.id?.value ?? '(anonymous)', range: this.r(node), parentId, params: [], metadata: {} });
+    this.addEdge(parentId, id, 'contains');
+    for (const base of node.extends ?? []) {
+      const name = base.expression?.name;
+      if (name) this.addEdge(id, id, 'inherits', name);
+    }
+    if (node.type === 'TSModuleDeclaration') for (const stmt of node.body?.body ?? []) this.visitNode(stmt, id);
   }
 
   /* ---------- Variable ---------- */
@@ -267,6 +319,15 @@ class JsWalker {
     for (const decl of node.declarations ?? []) {
       const pat = decl.init ? decl.id : decl.id;
       const name = this.extractPatternName(pat) ?? 'unknown';
+      // `const f = () => …` declares a function in all but syntax.
+      if (isFunctionNode(decl.init)) {
+        this.visitFunction(decl.init, parentId, name, decl);
+        continue;
+      }
+      if (decl.init?.type === 'ClassExpression') {
+        this.visitClass(decl.init, parentId, name);
+        continue;
+      }
       const symId = this.newId('var');
       this.addSymbol({
         id: symId,
@@ -318,12 +379,10 @@ class JsWalker {
   /* ---------- Export ---------- */
 
   private visitExport(node: any, parentId: string): void {
-    if (node.declaration) {
-      this.visitNode(node.declaration, parentId);
-    }
-    for (const spec of node.specifiers ?? []) {
-      // exports create reference edges later
-    }
+    const decl = node.declaration;
+    if (isFunctionNode(decl)) this.visitFunction(decl, parentId, decl.id?.name ?? 'default');
+    else if (decl && /Declaration$/.test(decl.type)) this.visitNode(decl, parentId);
+    else if (decl) this.visitExpr(decl, parentId);
   }
 
   /* ---------- Control flow: If ---------- */
@@ -353,12 +412,28 @@ class JsWalker {
       metadata: {},
     });
     this.addEdge(parentId, condId, 'contains');
+    this.visitHeader(parentId, range.start, node.test);
 
     // True branch
     this.visitBody(node.consequent, condId);
     // False branch
     if (node.alternate) {
       this.visitBody(node.alternate, condId);
+    }
+  }
+
+  /**
+   * Record the calls made by a control-flow header (`if (isValid(x))`). They run before
+   * the statement they guard, so they are ordered just ahead of it.
+   */
+  private visitHeader(parentId: string, before: number, ...exprs: any[]): void {
+    const mark = this.symbols.length;
+    for (const e of exprs) {
+      if (e?.type === 'VariableDeclaration') for (const d of e.declarations ?? []) this.visitExpr(d.init, parentId);
+      else this.visitExpr(e, parentId);
+    }
+    for (const sym of this.symbols.slice(mark)) {
+      if (sym.parentId === parentId) sym.metadata = { ...sym.metadata, order: before - 0.5 };
     }
   }
 
@@ -387,6 +462,7 @@ class JsWalker {
       metadata: {},
     });
     this.addEdge(parentId, loopId, 'contains');
+    this.visitHeader(parentId, range.start, node.init, node.test, node.update);
     this.visitBody(node.body, loopId);
   }
 
@@ -409,6 +485,7 @@ class JsWalker {
       metadata: {},
     });
     this.addEdge(parentId, loopId, 'contains');
+    this.visitHeader(parentId, range.start, node.test);
     this.visitBody(node.body, loopId);
   }
 
@@ -431,6 +508,7 @@ class JsWalker {
       metadata: {},
     });
     this.addEdge(parentId, loopId, 'contains');
+    this.visitHeader(parentId, range.start, node.test);
     this.visitBody(node.body, loopId);
   }
 
@@ -456,6 +534,7 @@ class JsWalker {
       metadata: {},
     });
     this.addEdge(parentId, loopId, 'contains');
+    this.visitHeader(parentId, range.start, node.right);
     this.visitBody(node.body, loopId);
   }
 
@@ -522,6 +601,7 @@ class JsWalker {
       metadata: {},
     });
     this.addEdge(parentId, switchId, 'contains');
+    this.visitHeader(parentId, range.start, node.discriminant);
 
     for (const cs of node.cases ?? []) {
       const caseId = this.newId('case');
@@ -529,7 +609,7 @@ class JsWalker {
       this.addSymbol({
         id: caseId,
         kind: 'condition',
-        name: `case ${caseLabel}`,
+        name: cs.test ? `case ${caseLabel}` : 'default',
         range: this.r(cs),
         parentId: switchId,
         condition: {
@@ -548,9 +628,13 @@ class JsWalker {
   /* ---------- Return ---------- */
 
   private visitReturn(node: any, parentId: string): void {
+    this.addReturn(node, node.argument, parentId);
+  }
+
+  private addReturn(node: any, argument: any, parentId: string): void {
     const symId = this.newId('ret');
     const range = this.r(node);
-    const exprSrc = node.argument ? this.source.slice(node.argument.start, node.argument.end) : '';
+    const exprSrc = argument ? this.source.slice(argument.start, argument.end) : '';
     this.addSymbol({
       id: symId,
       kind: 'return',
@@ -562,7 +646,7 @@ class JsWalker {
     this.addEdge(parentId, symId, 'contains');
     // Visit the returned expression so calls inside a return (e.g. `return n * fib(n-1)`)
     // are captured and resolved into call edges.
-    if (node.argument) this.visitExpr(node.argument, symId);
+    if (argument) this.visitExpr(argument, symId);
   }
 
   /* ---------- Throw ---------- */
@@ -580,6 +664,7 @@ class JsWalker {
       metadata: { expression: exprSrc },
     });
     this.addEdge(parentId, symId, 'contains');
+    if (node.argument) this.visitExpr(node.argument, symId);
   }
 
   /* ---------- Expression statement ---------- */
@@ -621,6 +706,7 @@ class JsWalker {
     if (!node || typeof node !== 'object') return;
     switch (node.type) {
       case 'CallExpression':
+      case 'OptionalCallExpression':
       case 'NewExpression':
         this.visitCall(node, parentId);
         break;
@@ -693,7 +779,7 @@ class JsWalker {
         name: `${calleeName}(...)`,
         range,
         parentId,
-        metadata: { callee: calleeName },
+        metadata: { callee: calleeName, ...(node.type === 'NewExpression' ? { isNew: true } : {}) },
       });
       this.addEdge(parentId, callId, 'contains');
     }
@@ -708,6 +794,11 @@ class JsWalker {
   }
 
   private visitAssignment(node: any, parentId: string): void {
+    // `exports.run = () => …` / `obj.handler = function () …`
+    if (isFunctionNode(node.right)) {
+      const name = node.left?.name ?? node.left?.property?.name;
+      if (name) { this.visitFunction(node.right, parentId, name, node); return; }
+    }
     if (node.left) this.visitExpr(node.left, parentId);
     if (node.right) this.visitExpr(node.right, parentId);
   }
@@ -734,13 +825,19 @@ class JsWalker {
   private extractCalleeName(callee: any): string | null {
     if (!callee) return null;
     if (callee.type === 'Identifier') return callee.name;
-    if (callee.type === 'MemberExpression') {
-      const prop = callee.computed ? '[...]' : (callee.property?.name ?? '');
-      const obj = callee.object?.name ?? '?';
+    if (callee.type === 'Super') return 'super';
+    if (callee.type === 'MemberExpression' || callee.type === 'OptionalMemberExpression') {
+      const prop = callee.computed ? '[...]' : (callee.property?.name ?? (callee.property?.id?.name ? `#${callee.property.id.name}` : ''));
+      const obj = callee.object?.name ??
+        (callee.object?.type === 'ThisExpression' ? 'this' : callee.object?.type === 'Super' ? 'super' : '?');
       return `${obj}.${prop}`;
     }
     return null;
   }
+}
+
+function isFunctionNode(node: any): boolean {
+  return node?.type === 'ArrowFunctionExpression' || node?.type === 'FunctionExpression' || node?.type === 'FunctionDeclaration';
 }
 
 /* ------------------------------------------------------------------ */

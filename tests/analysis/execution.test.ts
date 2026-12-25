@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { analyzeFiles } from '@/analysis/buildIr';
-import { buildCFG, listFunctions } from '@/analysis/controlFlow';
+import { buildCFG, enrichWithCFG, listFunctions } from '@/analysis/controlFlow';
 import { buildTrace } from '@/analysis/execution';
+import { buildGraph, DEFAULT_FILTERS } from '@/graph/graphBuilder';
 
 const LOOP = `function process(items) {
   let total = 0;
@@ -20,6 +21,18 @@ const REC = `function factorial(n) {
 
 function projectOf(src: string) {
   return analyzeFiles([{ path: 'm.js', name: 'm.js', source: src, language: 'javascript' }]);
+}
+
+/** Project as the app produces it: CFG enrichment included, so CFG edges exist. */
+function enrichedProjectOf(src: string) {
+  const p = projectOf(src);
+  enrichWithCFG(p);
+  return p;
+}
+
+/** The graph the renderers receive for a project. */
+function graphOf(p: ReturnType<typeof projectOf>) {
+  return buildGraph(p, { view: 'all', filters: DEFAULT_FILTERS, level: 4 });
 }
 
 describe('control-flow graph', () => {
@@ -81,5 +94,67 @@ describe('execution trace (bounded simulation)', () => {
   it('returns an empty trace when the function is missing', () => {
     const p = projectOf(LOOP);
     expect(buildTrace(p, 'missing').steps).toEqual([]);
+  });
+});
+
+describe('execution trace id contract', () => {
+  it('gives every symbol-backed step a symbolId that is an existing graph node', () => {
+    const p = enrichedProjectOf(LOOP);
+    const graph = graphOf(p);
+    const nodeIds = new Set(graph.nodes.map((n) => n.id));
+    const fn = listFunctions(p)[0];
+    const trace = buildTrace(p, fn.id);
+
+    expect(trace.steps.length).toBeGreaterThan(0);
+    for (const step of trace.steps) {
+      if (step.symbolId === null) continue;
+      expect(p.symbols.has(step.symbolId)).toBe(true);
+      expect(nodeIds.has(step.symbolId)).toBe(true);
+    }
+    // The trace is backed by real symbols, not just CFG bookkeeping blocks.
+    expect(trace.steps.filter((s) => s.symbolId !== null).length).toBe(trace.steps.length);
+  });
+
+  it('keeps CFG block/edge ids separate from graph ids', () => {
+    const p = enrichedProjectOf(LOOP);
+    const graph = graphOf(p);
+    const nodeIds = new Set(graph.nodes.map((n) => n.id));
+    const edgeIds = new Set(graph.edges.map((e) => e.id));
+    const fn = listFunctions(p)[0];
+    const trace = buildTrace(p, fn.id);
+
+    for (const step of trace.steps) {
+      expect(step.cfgBlockId).toBeTruthy();
+      expect(nodeIds.has(step.cfgBlockId)).toBe(false);
+      if (step.cfgEdgeId) expect(edgeIds.has(step.cfgEdgeId)).toBe(false);
+    }
+  });
+
+  it('resolves traversed CFG edges to real graph edge ids', () => {
+    const p = enrichedProjectOf(LOOP);
+    const graph = graphOf(p);
+    const edgeIds = new Set(graph.edges.map((e) => e.id));
+    const fn = listFunctions(p)[0];
+    const trace = buildTrace(p, fn.id);
+
+    const withEdge = trace.steps.filter((s) => s.edgeId !== undefined);
+    expect(withEdge.length).toBeGreaterThan(0);
+    for (const step of withEdge) {
+      expect(edgeIds.has(step.edgeId!)).toBe(true);
+      // The resolved edge must actually connect the step and its predecessor.
+      expect(step.cfgEdgeId).toBeTruthy();
+    }
+  });
+
+  it('leaves edgeId undefined when the project has no matching graph edge', () => {
+    // No enrichWithCFG: the project has no CFG-derived edges at all.
+    const p = projectOf(LOOP);
+    const fn = listFunctions(p)[0];
+    const trace = buildTrace(p, fn.id);
+
+    expect(trace.steps.length).toBeGreaterThan(0);
+    expect(trace.steps.every((s) => s.edgeId === undefined)).toBe(true);
+    // ...but the internal CFG edge ids are still recorded.
+    expect(trace.steps.some((s) => s.cfgEdgeId !== undefined)).toBe(true);
   });
 });

@@ -7,14 +7,14 @@
  * `delegate` (best-effort), and `Task.Run(...)` spawn hint (→ `spawns`).
  */
 
-import { makeCLikeParser, CLikeParser, type CLikeConfig } from './cLikeBase';
+import { CLikeParser, toSourceParser, type CLikeConfig, type ScopeKind } from './cLikeBase';
 import type { LanguageId } from '@/types/ir';
-import type { Cursor } from './tokens';
 
 const cfg: CLikeConfig = {
   language: 'csharp' as LanguageId,
   classKeyword: 'class',
   structKeyword: 'struct',
+  extraClassKeywords: ['record'],
   interfaceKeyword: 'interface',
   enumKeyword: 'enum',
   importKeyword: 'using',
@@ -24,6 +24,7 @@ const cfg: CLikeConfig = {
   ifKeyword: 'if',
   elseKeyword: 'else',
   forKeyword: 'for',
+  foreachKeyword: 'foreach',
   whileKeyword: 'while',
   doKeyword: 'do',
   switchKeyword: 'switch',
@@ -46,77 +47,27 @@ class CSharpParser extends CLikeParser {
     super(cfg);
   }
 
-  protected parseBaseList(classId: string): void {
-    // C#: `class Dog : Base, IFace` — first is inherits, rest are interfaces (implements).
-    if (this.isOp(':')) {
-      this.pos++;
-      let first = true;
-      while (!this.atEnd() && !this.isOp('{') && !this.isOp(';')) {
-        const t = this.peek();
-        if (t.type === 'name') {
-          const base = t.value;
-          this.pos++;
-          const isInterface = /^I[A-Z]/.test(base);
-          this.addEdge(classId, classId, isInterface ? 'implements' : 'inherits', base);
-          first = false;
-          if (this.isOp(',')) { this.pos++; continue; }
-          break;
-        } else if (this.isOp(',')) {
-          this.pos++;
-          continue;
-        } else if (t.type === 'op' && t.value === '<') {
-          // generic base list `Base<T>`: skip to '>'
-          let depth = 0;
-          while (!this.atEnd()) {
-            const g = this.peek();
-            if (g.type === 'op' && g.value === '<') depth++;
-            else if (g.type === 'op' && g.value === '>') { depth--; this.pos++; if (depth === 0) break; continue; }
-            this.pos++;
-          }
-          continue;
-        } else {
-          this.pos++;
-        }
-      }
-    }
+  /** `: Base, IFace` does not say which is which; the `I` prefix convention does. */
+  protected baseKind(base: string, _declared: 'inherits' | 'implements'): 'inherits' | 'implements' {
+    return /^I[A-Z]/.test(base) ? 'implements' : 'inherits';
   }
 
-  protected visitSpecial(parentId: string, _scopeKind: string): boolean {
-    // `async` keyword appears before return type — let it fall through to function detection.
-    if (this.matchesKeyword('async')) {
-      this.pos++; // async
-      // continue parsing the function as a normal statement (caller's loop re-enters)
-      return false;
-    }
-    // `delegate` — mark as a type-like symbol, skip body
-    if (this.matchesKeyword('delegate')) {
-      const start = this.cursor() as Cursor;
-      this.pos++;
-      let name = '';
-      while (!this.atEnd() && !this.isOp(';') && !this.isOp('{')) {
-        const t = this.peek();
-        if (t.type === 'name' && !name) name = t.value;
-        this.pos++;
-      }
-      const id = this.newId('type');
-      this.addSymbol({ id, kind: 'type', name: `delegate ${name}`, range: this.range(start, this.cursor()), parentId, metadata: { variant: 'delegate' } });
-      this.addEdge(parentId, id, 'contains');
-      if (this.isOp(';')) this.pos++;
-      return true;
-    }
-    // `Task.Run(...)` / `new Thread(...)` — detect spawn hints inside expression statements.
-    // Handled as a call symbol + spawns edge by scanning; done in parseExpressionStatement override.
-    return false;
+  protected visitSpecial(parentId: string, _scope: ScopeKind): boolean {
+    const start = this.pos;
+    this.skipModifiers();
+    if (!this.isKw('delegate')) return false;
+    const end = this.statementEnd(this.pos);
+    let paren = this.pos;
+    while (paren < end && !this.opAt(paren, '(')) paren++;
+    let nameIdx = paren - 1;
+    if (this.opAt(nameIdx, '>')) while (nameIdx > this.pos && !this.opAt(nameIdx + 1, '<')) nameIdx--;
+    if (paren === end || nameIdx <= this.pos) return false;
+    const name = this.tok(nameIdx).value;
+    const sym = this.emit('type', 'type', `delegate ${name}`, start, end, parentId, { metadata: { variant: 'delegate' } });
+    this.typeIndex.set(name, sym.id);
+    this.finish(end);
+    return true;
   }
 }
 
-export const csharpParser: import('./types').SourceParser = {
-  language: 'csharp',
-  parse(source: string, filePath: string): import('./types').ParserResult {
-    try {
-      return new CSharpParser().parse(source, filePath);
-    } catch (e) {
-      return { symbols: [], edges: [], diagnostics: [{ level: 'error', message: `Parser crashed: ${e instanceof Error ? e.message : String(e)}` }] };
-    }
-  },
-};
+export const csharpParser = toSourceParser('csharp', () => new CSharpParser());

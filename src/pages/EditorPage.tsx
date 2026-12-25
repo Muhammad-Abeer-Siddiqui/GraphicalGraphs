@@ -21,9 +21,9 @@ import { SettingsModal } from '@/components/SettingsModal';
 import { SearchPanel } from '@/components/SearchPanel';
 import { ExportMenu } from '@/components/ExportMenu';
 import { FileExplorer } from '@/components/FileExplorer';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { decodeShare, buildShareUrl, exportJSON, exportPNG } from '@/utils/share';
-import { listFunctions } from '@/analysis/controlFlow';
-import { Play, Loader2, Search, Share2, Maximize2, Home } from 'lucide-react';
+import { Play, Loader2, Search, Share2, Maximize2, Home, Settings2 } from 'lucide-react';
 
 // The 3D view pulls in Three.js + R3F, which is heavy; load it only when needed.
 const Graph3D = lazy(() =>
@@ -44,6 +44,8 @@ export function EditorPage() {
   const diagnostics = useStore((s) => s.diagnostics);
   const selectedNodeId = useStore((s) => s.selectedNodeId);
   const setSelectedNodeId = useStore((s) => s.setSelectedNodeId);
+  const notice = useStore((s) => s.notice);
+  const showNotice = useStore((s) => s.showNotice);
 
   const [showSettings, setShowSettings] = useState(false);
   const [exportAnchor, setExportAnchor] = useState<DOMRect | null>(null);
@@ -98,11 +100,10 @@ export function EditorPage() {
   useEffect(() => {
     const payload = decodeShare(window.location.hash);
     if (payload && payload.files.length) {
-      ctrl.addFiles(payload.files.map((f) => ({ name: f.name || f.path, source: f.source })));
+      // Keep each shared file's own language so a mixed-language project stays mixed.
+      ctrl.addFiles(payload.files.map((f) => ({ name: f.name || f.path, source: f.source, language: f.language })));
       if (payload.settings) {
-        for (const [k, v] of Object.entries(payload.settings)) {
-          useStore.getState().setSetting(k as any, v as any);
-        }
+        useStore.setState((s) => ({ settings: { ...s.settings, ...payload.settings } }));
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -127,20 +128,26 @@ export function EditorPage() {
   // On mobile, surface the Inspector automatically when a node gets selected
   // (e.g. tapping a node or picking a search result) so details are visible.
   useEffect(() => {
-    if (isMobile && selectedNodeId) setMobileTab('inspector');
+    if (isMobile && selectedNodeId) setMobileTab((tab) => (tab === 'graph' ? 'inspector' : tab));
   }, [selectedNodeId, isMobile]);
 
-  const startExecution = () => {
-    if (executionTrace) {
-      setExecutionRunning(true);
-    } else if (project) {
-      const id = selectedNodeId ?? listFunctions(project)[0]?.id;
-      if (id) {
-        ctrl.runExecution(id);
-        useStore.getState().setExecutionRunning(true);
+  // Ctrl/Cmd+K opens search from anywhere, including the code editor.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setShowSearch(true);
       }
-    }
-  };
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, []);
+
+  useEffect(() => {
+    if (!notice) return;
+    const t = window.setTimeout(() => showNotice(null), 3500);
+    return () => window.clearTimeout(t);
+  }, [notice, showNotice]);
 
   const handleExportClick = (e: React.MouseEvent) => {
     setExportAnchor((e.currentTarget as HTMLElement).getBoundingClientRect());
@@ -152,7 +159,7 @@ export function EditorPage() {
     const url = buildShareUrl(payload);
     if (navigator.clipboard) {
       navigator.clipboard.writeText(url).then(
-        () => alert('Share link copied to clipboard!'),
+        () => showNotice('Share link copied to clipboard.'),
         () => window.prompt('Copy this share link:', url),
       );
     } else {
@@ -165,17 +172,29 @@ export function EditorPage() {
     if (kind === 'json' && p) {
       exportJSON(p, settings);
     } else if (kind === 'png' && graphWrapRef.current) {
-      exportPNG(graphWrapRef.current, 'codemind.png');
+      exportPNG(graphWrapRef.current, 'codemind.png').catch(() => showNotice('The image could not be created.'));
     }
     setExportAnchor(null);
   };
 
-  const viz = settings.viewMode === '3d' ? (
-    <Suspense fallback={<div className="flex h-full items-center justify-center text-[13px] text-slate-500">Loading 3D view…</div>}>
-      <Graph3D />
-    </Suspense>
-  ) : (
-    <Graph2D />
+  // The empty overlay is only for code we looked at and found nothing in.
+  const viz = (
+    <>
+      <ErrorBoundary key={settings.viewMode}>
+        {settings.viewMode === '3d' ? (
+          <Suspense fallback={<div className="flex h-full items-center justify-center text-[13px] text-slate-500">Loading 3D view…</div>}>
+            <Graph3D />
+          </Suspense>
+        ) : (
+          <Graph2D />
+        )}
+      </ErrorBoundary>
+      {project && project.symbols.size === 0 && (
+        <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-4 text-center text-[13px] text-slate-500">
+          No symbols detected. Check the code for errors, or pick its language above the editor.
+        </div>
+      )}
+    </>
   );
 
   const editorPanel = (
@@ -187,13 +206,7 @@ export function EditorPage() {
 
   const inspectorPanel = (
     <div className="h-full w-full overflow-y-auto">
-      <Inspector />
-    </div>
-  );
-
-  const noSymbolsOverlay = project && project.symbols.size === 0 && (
-    <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-4 text-center text-[13px] text-slate-500">
-      No symbols detected. Try a supported language (JS/TS/Python).
+      <Inspector onGoToSource={() => setMobileTab('code')} />
     </div>
   );
 
@@ -203,7 +216,6 @@ export function EditorPage() {
     return (
       <div ref={graphWrapRef} className="relative h-full w-full">
         {viz}
-        {noSymbolsOverlay}
       </div>
     );
   };
@@ -240,14 +252,14 @@ export function EditorPage() {
         </div>
         <div className="flex items-center gap-1.5 sm:gap-2">
           <button
-            onClick={startExecution}
+            onClick={ctrl.runExecution}
             disabled={!project}
             className="flex items-center gap-1.5 rounded-lg bg-plasma-violet/20 px-2.5 py-1.5 text-[12px] font-medium text-plasma-violet hover:bg-plasma-violet/30 disabled:opacity-40 sm:px-3"
             title="Run execution animation"
           >
             <Play size={13} /> <span className="hidden sm:inline">Run</span>
           </button>
-          <button onClick={() => setShowSearch(true)} className="flex items-center gap-1.5 rounded-lg border border-space-600 px-2.5 py-1.5 text-[12px] text-slate-300 hover:bg-space-700 sm:px-3" title="Search">
+          <button onClick={() => setShowSearch(true)} className="flex items-center gap-1.5 rounded-lg border border-space-600 px-2.5 py-1.5 text-[12px] text-slate-300 hover:bg-space-700 sm:px-3" title="Search" aria-keyshortcuts="Control+K">
             <Search size={13} /> <span className="hidden sm:inline">Search</span>
           </button>
           <button onClick={handleShare} className="flex items-center gap-1.5 rounded-lg border border-space-600 px-2.5 py-1.5 text-[12px] text-slate-300 hover:bg-space-700 sm:px-3" title="Share link">
@@ -255,6 +267,10 @@ export function EditorPage() {
           </button>
           <button onClick={handleExportClick} className="flex items-center gap-1.5 rounded-lg border border-space-600 px-2.5 py-1.5 text-[12px] text-slate-300 hover:bg-space-700 sm:px-3" title="Export PNG/JSON">
             <Maximize2 size={13} /> <span className="hidden sm:inline">Export</span>
+          </button>
+          {/* The toolbar's settings button is desktop-only. */}
+          <button onClick={() => setShowSettings(true)} className="rounded-lg border border-space-600 px-2.5 py-1.5 text-slate-300 hover:bg-space-700 lg:hidden" title="Preferences" aria-label="Preferences">
+            <Settings2 size={13} />
           </button>
         </div>
       </header>
@@ -271,7 +287,7 @@ export function EditorPage() {
       {diagnostics.some((d) => d.level === 'error') && (
         <div className="border-b border-plasma-pink/40 bg-plasma-pink/10 px-4 py-1 text-[11px] text-plasma-pink">
           {diagnostics.filter((d) => d.level === 'error').slice(0, 2).map((d, i) => (
-            <div key={i}>⚠ {d.message}</div>
+            <div key={i}>⚠ {d.line ? `Line ${d.line}: ` : ''}{d.message}</div>
           ))}
         </div>
       )}
@@ -314,11 +330,6 @@ export function EditorPage() {
           {/* Visualization */}
           <div ref={graphWrapRef} className="relative min-w-0 flex-1">
             {viz}
-            {project && project.symbols.size === 0 && (
-              <div className="absolute inset-0 flex items-center justify-center text-[13px] text-slate-500">
-                No symbols detected. Try a supported language (JS/TS/Python).
-              </div>
-            )}
           </div>
 
           {/* Inspector */}
@@ -328,9 +339,14 @@ export function EditorPage() {
         </div>
       )}
 
+      {notice && (
+        <div role="status" className="pointer-events-none fixed bottom-16 left-1/2 z-50 -translate-x-1/2 rounded-lg border border-space-600 bg-space-850 px-4 py-2 text-[12px] text-slate-200 shadow-glow">
+          {notice}
+        </div>
+      )}
 
       {showSettings && <SettingsModal onClose={() => setShowSettings(false)} />}
-      {showSearch && <SearchPanel onClose={() => setShowSearch(false)} onSelect={(id) => { setSelectedNodeId(id); setShowSearch(false); }} />}
+      {showSearch && <SearchPanel onClose={() => setShowSearch(false)} onSelect={(id) => { setSelectedNodeId(id); setShowSearch(false); setMobileTab('inspector'); }} />}
       {exportAnchor && <ExportMenu anchor={exportAnchor} onClose={() => setExportAnchor(null)} onPick={handleExport} />}
     </div>
   );

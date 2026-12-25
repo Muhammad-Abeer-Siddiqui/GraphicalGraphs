@@ -21,9 +21,11 @@ this value come from?”* in seconds instead of scroll-minutes.
 
 ## Features
 
-- **Real AST parsing** (not regex) for **JavaScript, TypeScript, and Python** via
-  `@babel/parser` and a purpose-built Python tokenizer. **JSON** is supported for
-  config visualization. Unsupported languages degrade gracefully with a warning.
+- **Ten languages, parsed not grepped** — **JavaScript** and **TypeScript** use
+  `@babel/parser`; **Python, C, C++, Java, Go, Rust and C#** use purpose-built
+  tokenizers and structural parsers; **JSON** is drawn as a config tree. One project
+  can mix them. The non-JS parsers understand structure (types, functions, branches,
+  loops, calls), not full semantics: there is no type checking or macro expansion.
 - **Graph views**:
   - **All** — everything at once, with relationship edges.
   - **Calls** — the call graph (`A → B`).
@@ -33,10 +35,10 @@ this value come from?”* in seconds instead of scroll-minutes.
   - **Symbols** — the containment hierarchy.
 - **2D + 3D modes**. 2D uses [React Flow](https://reactflow.dev); 3D uses
   [Three.js](https://threejs.org) via React Three Fiber, with a holographic space
-  aesthetic, particles, and bloom.
+  aesthetic and optional bloom.
 - **Execution animation** — a *bounded* static simulation of the control-flow graph.
-  Press **Run** and watch the active node walk through the function. Loops and
-  recursion are unrolled a fixed number of times (never infinite).
+  Select a function, press **Run** and watch the active node walk through it, in 2D
+  or 3D. Loops are unrolled a fixed number of times (never infinite).
 - **Focus mode** — zoom into a class/function and see only its subtree.
 - **Abstraction levels (L1–L4)** — from architecture only (L1) to every variable
   and expression (L4).
@@ -44,11 +46,15 @@ this value come from?”* in seconds instead of scroll-minutes.
   generated from the model. No AI, no network, no hallucination.
 - **Complexity metrics** — cyclomatic + cognitive complexity, nesting depth,
   branch/loop counts, and a severity rating per function.
-- **Recursion detection** — recursive functions are flagged with a badge and a
-  self-edge.
+- **Recursion detection** — recursive functions are flagged with a badge, including
+  functions that recurse through each other.
 - **Code ⇄ graph sync** — click a node to highlight its source; click a line in the
   editor to select the deepest symbol there.
-- **Search, filters, multi-file** support.
+- **Search** (`Ctrl`/`Cmd`+`K`), **filters and multi-file** projects, with calls,
+  imports and inheritance linked across files.
+- **Stays put while you type** — nodes keep their identity, position and selection
+  between edits, and a half-typed line does not wipe the graph.
+- **Remembers your settings** and theme in this browser.
 - **Export** the graph as **PNG** or the full analysis as **JSON**.
 - **Shareable links** — the source + settings are encoded into the URL hash. Opening
   the link rebuilds the visualization. Nothing is uploaded anywhere.
@@ -83,7 +89,7 @@ That's it. No backend to provision.
 ```
 src/
   analysis/            # language-neutral analysis pipeline (the heart)
-    parser/           #   per-language parsers (js/ts, python, json) -> RawSymbol/RawEdge
+    parser/           #   per-language parsers -> RawSymbol/RawEdge (cLikeBase.ts is shared by C, C++, Java, Go, Rust, C#)
     buildIr.ts        #   Raw* -> CodeProject (IR): call resolution, recursion, complexity, explanations
     controlFlow/      #   CFG construction per function
     execution/        #   bounded execution-trace simulation for the animation
@@ -107,9 +113,9 @@ parser-specific AST, so adding a language means writing one parser.
 
 ## How the execution animation stays safe
 
-`buildTrace` walks the CFG with hard caps — `maxLoopIterations = 4`,
-`maxRecursionDepth = 4`, and an absolute `MAX_STEPS = 400`. Infinite loops and
-recursive functions therefore animate a finite, representative slice rather than
+`buildTrace` walks one function's CFG with hard caps — `maxLoopIterations = 4` and an
+absolute `MAX_STEPS = 400`. Calls, recursive ones included, are shown as a step and not
+entered. Infinite loops therefore animate a finite, representative slice rather than
 hanging the tab.
 
 ## Privacy & security
@@ -129,18 +135,19 @@ Vitest.
 
 ## Testing
 
-The suite (50+ tests) covers the pure analysis core:
+The unit suite covers the pure analysis core:
 
 - language detection + support matrix
-- JS/TS, Python, and JSON parsing → IR
-- call resolution, recursion detection, complexity
+- parsing → IR for every supported language, including broken code
+- call, import and type resolution, recursion detection, complexity
 - graph builder (filters, views, abstraction levels, focus scope)
 - layout algorithms (determinism, completeness, separation)
 - control-flow graph + bounded execution trace
 - share-link encode/decode round-trip (incl. unicode)
 
 ```bash
-npm run test
+npm run test       # unit tests (Vitest)
+npm run test:e2e   # browser tests (Playwright; uses Microsoft Edge locally)
 ```
 
 ## License

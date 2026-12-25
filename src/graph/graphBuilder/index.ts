@@ -13,7 +13,9 @@
 
 import type { CodeProject, CodeSymbol } from '@/types/ir';
 import type { GraphModel, GraphView, NodeFilterKind, GraphNodeData } from '@/types/graph';
-import { nodeFromSymbol, edgeFromCodeEdge, edgeVisibleInView } from '../nodeTypes';
+import { categoryOf, edgeCategory, nodeFromSymbol, edgeFromCodeEdge, edgeVisibleInView } from '../nodeTypes';
+
+export { categoryOf as nodeCategory };
 
 export type AbstractionLevel = 1 | 2 | 3 | 4;
 
@@ -33,8 +35,8 @@ export function buildGraph(project: CodeProject, opts: BuildGraphOptions): Graph
   );
 
   const allowed = (sym: CodeSymbol): boolean => {
-    const cat = nodeCategory(sym);
-    if (!visibleKinds.has(cat)) return false;
+    // Files are the backbone every other node hangs from, so no filter hides them.
+    if (sym.kind !== 'file' && !visibleKinds.has(categoryOf(sym))) return false;
     if (!passesLevel(sym, level, project)) return false;
     return true;
   };
@@ -63,6 +65,12 @@ export function buildGraph(project: CodeProject, opts: BuildGraphOptions): Graph
   const edges = project.edges
     .filter((e) => nodeMap.has(e.source) && nodeMap.has(e.target))
     .filter((e) => {
+      const category = edgeCategory(e.kind);
+      if (category && !visibleKinds.has(category)) return false;
+      // An unresolved import points at itself; the import node already says it all.
+      return !(e.kind === 'imports' && e.source === e.target);
+    })
+    .filter((e) => {
       // `contains` edges are the structural backbone (file→function→body,
       // class→method, loop→body). They are shown whenever the view's purpose is
       // structural (`all`, `symbol`) or the caller opts in, and are otherwise
@@ -75,35 +83,6 @@ export function buildGraph(project: CodeProject, opts: BuildGraphOptions): Graph
     .map(edgeFromCodeEdge);
 
   return { nodes, edges };
-}
-
-export function nodeCategory(sym: CodeSymbol): NodeFilterKind {
-  switch (sym.kind) {
-    case 'function': case 'method': return 'function';
-    case 'class':
-    case 'interface':
-    case 'struct':
-    case 'enum':
-    case 'type':
-    case 'object':
-    case 'module':
-      return 'class';
-    case 'variable':
-    case 'parameter':
-    case 'pointer':
-    case 'reference':
-    case 'borrow':
-      return 'variable';
-    case 'loop': return 'loop';
-    case 'condition': return 'condition';
-    case 'import': return sym.isExternal ? 'external' : 'import';
-    case 'return': return 'return';
-    case 'throw': case 'try': return 'error';
-    case 'concurrency':
-    case 'external_api':
-      return 'external';
-    default: return 'function';
-  }
 }
 
 function passesLevel(sym: CodeSymbol, level: AbstractionLevel, project: CodeProject): boolean {

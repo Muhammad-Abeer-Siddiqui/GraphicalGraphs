@@ -56,6 +56,11 @@ export const NODE_LABELS: Record<NodeFilterKind, string> = {
   'data-flow': 'DATA',
 };
 
+/** Files and the various types share a color with others, so name the exact kind. */
+export function nodeLabel(kind: string, category: NodeFilterKind): string {
+  return kind === 'file' || category === 'class' ? kind.toUpperCase() : NODE_LABELS[category];
+}
+
 export const EDGE_COLORS: Record<EdgeKind, string> = {
   call: '#ff5fd0',
   contains: '#3a4a6a',

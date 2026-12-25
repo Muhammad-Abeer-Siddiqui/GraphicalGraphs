@@ -3,14 +3,12 @@
  *
  * Share encodes the current source(s) + active settings into a compact, URL-safe
  * base64 string appended to the URL hash. No backend, no account — the link itself
- * carries the code. We keep it small by gzipping-ish (here: compress via simple
- * JSON + base64 with URL-safe alphabet).
+ * carries the code.
  */
 
 import type { CodeProject } from '@/types/ir';
-import type { GraphView, GraphLayout, ViewMode, NodeFilterKind } from '@/types/graph';
-import type { AbstractionLevel } from '@/graph/graphBuilder';
 import type { AppSettings } from '@/store/settings';
+import { sanitizeSettings } from '@/store/persist';
 import { useStore } from '@/store';
 
 export interface SharePayload {
@@ -42,7 +40,9 @@ export function decodeShare(hash: string): SharePayload | null {
     const json = decodeURIComponent(escape(atob(fromUrlSafe(cleaned))));
     const parsed = JSON.parse(json);
     if (!parsed.files || !Array.isArray(parsed.files)) return null;
-    return parsed as SharePayload;
+    // A link is outside input: keep only well-formed files and known settings.
+    const files = parsed.files.filter((f: any) => f && typeof f.source === 'string' && typeof (f.name || f.path) === 'string');
+    return { v: 1, files, settings: sanitizeSettings(parsed.settings) };
   } catch {
     return null;
   }

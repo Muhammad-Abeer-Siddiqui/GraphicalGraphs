@@ -51,6 +51,26 @@ test.describe('File Upload', () => {
     await expect(page.locator('.cm-editor')).toBeVisible({ timeout: 10000 });
   });
 
+  test('should analyze a mixed-language upload with one parser per file', async ({ landingPage, page }) => {
+    const jsFile = path.join(tempDir, 'mixed-main.js');
+    const pyFile = path.join(tempDir, 'mixed-tool.py');
+    fs.writeFileSync(jsFile, 'function jsOnly(value) {\n  return value + 1;\n}\n');
+    fs.writeFileSync(pyFile, 'def py_only(value):\n    if value:\n        return value\n    return 0\n');
+
+    await landingPage.goto();
+    await landingPage.uploadFiles([jsFile, pyFile]);
+    await expect(page).toHaveURL(/\/editor/);
+
+    const graph = page.locator('.react-flow').first();
+    await expect(graph).toBeVisible({ timeout: 15000 });
+
+    // The JS file is parsed by the JS parser...
+    await expect(page.locator('.react-flow__node', { hasText: 'jsOnly' })).toBeVisible({ timeout: 15000 });
+    // ...and the Python file by the Python parser. A JS parse of this file fails, so
+    // this node only exists when per-file language resolution actually works.
+    await expect(page.locator('.react-flow__node', { hasText: 'py_only' })).toBeVisible({ timeout: 15000 });
+  });
+
   test('should handle invalid file gracefully', async ({ landingPage, page }) => {
     // Create invalid file
     const invalidFile = path.join(tempDir, 'invalid.txt');

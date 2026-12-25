@@ -42,7 +42,7 @@ export function Landing({ onPick, onClose, onFiles }: { onPick: (s: SampleProjec
           </span>
         </div>
         <a
-          href="https://github.com"
+          href="https://github.com/Muhammad-Abeer-Siddiqui/GraphicalGraphs"
           target="_blank"
           rel="noreferrer"
           className="flex items-center gap-1.5 rounded-lg border border-space-600 px-3 py-1.5 text-[12px] text-slate-300 hover:bg-space-700"

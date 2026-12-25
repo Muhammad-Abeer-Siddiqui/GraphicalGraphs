@@ -10,14 +10,14 @@
  * binding it references, with medium confidence — never claim it is "valid".
  */
 
-import { makeCLikeParser, CLikeParser, type CLikeConfig } from './cLikeBase';
+import { CLikeParser, toSourceParser, type CLikeConfig, type ScopeKind } from './cLikeBase';
 import type { LanguageId } from '@/types/ir';
-import type { Tok, Cursor } from './tokens';
-import { matchingBraceOffset } from './tokens';
 
 const cfg: CLikeConfig = {
   language: 'rust' as LanguageId,
   moduleKeyword: 'mod',
+  lifetimes: true,
+  functionKeyword: 'fn',
   classKeyword: 'struct',
   structKeyword: 'struct',
   interfaceKeyword: 'trait',
@@ -47,111 +47,106 @@ const cfg: CLikeConfig = {
 class RustParser extends CLikeParser {
   constructor() {
     super(cfg);
+    this.modifiers = new Set(['pub', 'unsafe', 'async', 'extern', 'default', 'const']);
   }
 
-  protected parseStatement(parentId: string, scopeKind: 'file' | 'class' | 'function' | 'block' | 'namespace'): boolean {
-    // Detect `let y = &x` borrow / `let y = x` plain.
-    if (this.matchesKeyword('let')) {
-      const start = this.cursor() as Cursor;
-      const letTok = this.peek();
-      const isLet = letTok.value === 'let';
-      if (isLet) {
-        this.pos++; // let
-        // optional mut
-        if (this.peek().value === 'mut') this.pos++;
-        const nameTok = this.peek();
-        const name = nameTok.type === 'name' ? nameTok.value : '(binding)';
-        if (nameTok.type === 'name') this.pos++;
-        // Scan the whole binding expression (up to ';' or '{') for a `&name` borrow.
-        // The borrow can appear either before `=` (e.g. `let &x = ...`) or in the RHS
-        // (e.g. `let b = &p.x`).
-        let isBorrow = false;
-        let borrowTarget: string | null = null;
-        let rhsDepth = 0;
-        while (!this.atEnd() && !this.isOp(';') && !this.isOp('{')) {
-          const t = this.peek();
-          if (t.type === 'op' && (t.value === '(' || t.value === '{')) rhsDepth++;
-          else if (t.type === 'op' && (t.value === ')' || t.value === '}')) {
-            if (rhsDepth > 0) rhsDepth--;
-          }
-          if (rhsDepth === 0 && t.type === 'op' && t.value === '&') {
-            // &x borrow — next significant token (after `*`) names the borrowed binding.
-            let j = this.pos + 1;
-            while (j < this.toks.length && this.toks[j].type !== 'name' && this.toks[j].type !== 'op') j++;
-            if (this.toks[j]?.type === 'name') {
-              isBorrow = true;
-              borrowTarget = this.toks[j].value;
-            }
-          }
-          this.pos++;
-        }
-        const range = this.range(start, this.cursor());
-        if (isBorrow) {
-          const id = this.newId('borrow');
-          this.addSymbol({
-            id, kind: 'borrow', name, range, parentId,
-            metadata: { of: borrowTarget, isBorrow: true },
-          });
-          this.addEdge(parentId, id, 'contains');
-          if (borrowTarget) {
-            this.addEdge(id, id, 'borrow-of', borrowTarget, 'medium',
-              `Borrow expression: '${name}' borrows '${borrowTarget}' (statically detected; borrow-checker validity not asserted)`);
-          }
-        } else {
-          const id = this.newId('var');
-          this.addSymbol({ id, kind: 'variable', name, range, parentId, metadata: {} });
-          this.addEdge(parentId, id, 'contains');
-        }
-        if (this.isOp(';')) this.pos++;
+  /** Rust parameters read `name: Type`; `&mut self` is just `self`. */
+  protected paramName(from: number, to: number): string | null {
+    for (let i = from; i < to; i++) {
+      const t = this.tok(i);
+      if (t.type === 'name' && t.value !== 'mut' && t.value !== 'ref') return t.value;
+      if (t.type === 'op' && t.value === '(') return '(…)';
+    }
+    return null;
+  }
+
+  protected visitSpecial(parentId: string, scope: ScopeKind): boolean {
+    if (this.isKw('pub') && this.opAt(this.pos + 1, '(')) { // pub(crate)
+      this.pos = this.next(this.pos + 1);
+      this.parseOne(parentId, scope);
+      return true;
+    }
+    const constant = this.isKw('static') || (this.isKw('const') && !['fn', 'unsafe', 'async', 'extern'].includes(this.peek(1).value));
+    if (this.isKw('let') || constant) return this.parseLet(parentId);
+    if (this.isKw('impl')) return this.parseImpl(parentId);
+    // The trailing expression of a function body is its return value.
+    if (scope === 'function' && !this.startsStatementKeyword()) {
+      const end = this.statementEnd(this.pos);
+      if (end >= this.limit && end > this.pos) {
+        const expression = this.text(this.pos, end);
+        const flat = expression.replace(/\s+/g, ' ');
+        const sym = this.emit('ret', 'return', `return ${flat.length > 40 ? `${flat.slice(0, 39)}…` : flat}`, this.pos, end, parentId,
+          { metadata: { expression, implicit: true } });
+        this.captureCalls(sym.id, this.pos, end);
+        this.pos = end;
         return true;
       }
     }
-    return super.parseStatement(parentId, scopeKind);
+    return false;
   }
 
-  protected visitSpecial(parentId: string, _scopeKind: string): boolean {
-    // `impl Type { ... }` or `impl Trait for Type { ... }` → scope as 'class'
-    if (this.matchesKeyword('impl')) {
-      const start = this.cursor() as Cursor;
-      this.pos++; // impl
-      // collect the type name (last name before '{')
-      let typeName = '';
-      while (!this.atEnd() && !this.isOp('{') && !this.isOp(';')) {
-        const t = this.peek();
-        if (t.type === 'name') typeName = t.value;
-        this.pos++;
-      }
-      const id = this.newId('cls');
-      this.addSymbol({ id, kind: 'class', name: `impl ${typeName}`, range: this.range(start, this.cursor()), parentId, params: [], metadata: { variant: 'impl', typeName } });
-      this.addEdge(parentId, id, 'contains');
-      if (this.isOp('{')) {
-        const closeIdx = matchingBraceOffset(this.toks, this.pos);
-        this.pos++;
-        this.scopeStack.push(id);
-        this.parseScope(id, 'class');
-        this.pos = closeIdx + 1;
-        this.scopeStack.pop();
-      } else if (this.isOp(';')) {
-        this.pos++;
-      }
-      return true;
+  private startsStatementKeyword(): boolean {
+    const t = this.peek();
+    return t.type === 'name' && [
+      'if', 'for', 'while', 'loop', 'match', 'return', 'fn', 'struct', 'enum', 'trait', 'mod', 'use', 'type',
+      'pub', 'unsafe', 'async', 'const', 'extern', 'break', 'continue',
+    ].includes(t.value);
+  }
+
+  /** `let y = &x` is a borrow; any other binding is a variable. */
+  private parseLet(parentId: string): boolean {
+    const start = this.pos;
+    const end = this.statementEnd(start);
+    this.pos++;
+    while (this.isKw('mut') || this.isKw('ref')) this.pos++;
+    const eq = this.findAssign(this.pos, end);
+    const patternEnd = eq < 0 ? end : eq;
+    let nameEnd = this.pos;
+    while (nameEnd < patternEnd && !this.opAt(nameEnd, ':')) nameEnd = this.next(nameEnd);
+    const name = this.text(this.pos, nameEnd) || '(binding)';
+    const value = eq < 0 ? '' : this.text(eq + 1, end);
+
+    let at = eq + 1;
+    const borrows = eq >= 0 && this.opAt(at, '&');
+    if (borrows) { at++; while (this.tok(at).value === 'mut' || this.opAt(at, '*')) at++; }
+    if (borrows && this.tok(at).type === 'name') {
+      const target = this.tok(at).value;
+      const sym = this.emit('borrow', 'borrow', name, start, end, parentId, { metadata: { of: target, borrowTarget: target, isBorrow: true, value } });
+      this.addEdge(sym.id, this.varIndex.get(target) ?? sym.id, 'borrow-of', target, 'medium',
+        `Borrow expression: '${name}' borrows '${target}' (statically detected; borrow-checker validity not asserted)`);
+      this.varIndex.set(name, sym.id);
+    } else {
+      const sym = this.emit('var', 'variable', name, start, end, parentId, { metadata: { value } });
+      this.varIndex.set(name, sym.id);
     }
-    // `use ...;` → import
-    if (this.matchesKeyword('use')) {
-      this.parseImport(parentId);
-      return true;
+    if (eq >= 0) this.captureCalls(parentId, eq + 1, end);
+    this.finish(end);
+    return true;
+  }
+
+  /** `impl Type { … }` / `impl Trait for Type { … }`: a scope that holds methods. */
+  private parseImpl(parentId: string): boolean {
+    const start = this.pos;
+    this.pos++;
+    const generic = this.skipAngles(this.pos);
+    if (generic > 0) this.pos = generic;
+    let name = '';
+    let trait = '';
+    while (!this.atEnd() && !this.isOp('{') && !this.isOp(';') && !this.isKw('where')) {
+      const angle = this.skipAngles(this.pos);
+      if (angle > 0) { this.pos = angle; continue; }
+      if (this.isKw('for')) { trait = name; name = ''; }
+      else if (this.peek().type === 'name') name = this.peek().value;
+      this.pos++;
     }
-    return false;
+    while (!this.atEnd() && !this.isOp('{') && !this.isOp(';')) this.pos++;
+    const sym = this.emit('cls', 'class', trait ? `impl ${trait} for ${name}` : `impl ${name}`, start, this.pos, parentId,
+      { params: [], metadata: { variant: 'impl', typeName: name } });
+    if (trait) this.addEdge(sym.id, sym.id, 'implements', trait);
+    if (this.isOp('{')) this.parseBlock(sym.id, 'class');
+    this.close(sym, start);
+    return true;
   }
 }
 
-export const rustParser: import('./types').SourceParser = {
-  language: 'rust',
-  parse(source: string, filePath: string): import('./types').ParserResult {
-    try {
-      return new RustParser().parse(source, filePath);
-    } catch (e) {
-      return { symbols: [], edges: [], diagnostics: [{ level: 'error', message: `Parser crashed: ${e instanceof Error ? e.message : String(e)}` }] };
-    }
-  },
-};
+export const rustParser = toSourceParser('rust', () => new RustParser());
