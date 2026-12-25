@@ -19,8 +19,7 @@ import { CodeNode } from './CodeNode';
 import { CodeEdge } from './CodeEdge';
 import { NODE_COLORS, EDGE_COLORS } from './nodeVisuals';
 import { applyLayout, type LayoutName } from '@/graph/layouts';
-import { useAutoAnalyze } from '@/workers/analysisClient';
-import { Search } from 'lucide-react';
+import { useExecutionHighlight } from '@/graph/executionHighlight';
 
 /**
  * SVG `<defs>` holding one arrowhead marker per edge color. React Flow's
@@ -61,40 +60,66 @@ function Graph2DInner() {
   const selectedNodeId = useStore((s) => s.selectedNodeId);
   const setSelectedNodeId = useStore((s) => s.setSelectedNodeId);
   const setSelectedEdgeId = useStore((s) => s.setSelectedEdgeId);
-  const project = useStore((s) => s.project);
   const focusScopeId = useStore((s) => s.focusScopeId);
+  const { activeNodeId } = useExecutionHighlight();
   const layout = settings.layout as LayoutName;
-  const autoAnalyze = useAutoAnalyze();
-  const { fitView, setCenter } = useReactFlow();
+  const animate = settings.animation && !settings.reducedMotion;
+  const { fitView, setCenter, getInternalNode, getViewport } = useReactFlow();
   const containerRef = useRef<HTMLDivElement>(null);
 
-  // Build initial nodes from layout, then let ReactFlow manage positions via state
-  const initialNodes = useMemo<Node[]>(() => {
+  /** Where the user dragged nodes to. Node ids survive edits, so these do too. */
+  const dragged = useRef(new Map<string, { x: number; y: number }>());
+  const arrangement = `${layout}|${focusScopeId ?? ''}`;
+  const lastArrangement = useRef(arrangement);
+  if (lastArrangement.current !== arrangement) {
+    lastArrangement.current = arrangement;
+    dragged.current.clear();
+  }
+
+  const laidOut = useMemo<Node[]>(() => {
     const positions = applyLayout({ nodes, edges }, layout);
     return nodes.map((n) => ({
       id: n.id,
       type: 'code',
-      position: positions[n.id] ?? { x: Math.random() * 400, y: Math.random() * 400 },
+      position: dragged.current.get(n.id) ?? positions[n.id] ?? { x: 0, y: 0 },
       data: n as any,
       draggable: true,
     }));
   }, [nodes, edges, layout]);
 
-  const [rfNodes, setRfNodes] = useState<Node[]>(initialNodes);
-
-  // Sync nodes from layout when graph rebuilds (new file/analysis/layout change)
-  const rebuildKey = useMemo(
-    () => `${nodes.length}-${edges.length}-${layout}-${focusScopeId ?? ''}`,
-    [nodes.length, edges.length, layout, focusScopeId],
-  );
-  const didFit = useRef<string>('');
+  // React Flow owns positions from here on (dragging); re-seed it for each new graph.
+  const [rfNodes, setRfNodes] = useState<Node[]>(laidOut);
+  const shown = useRef({ ids: new Set<string>(), view: '' });
+  const view = `${arrangement}|${settings.graphView}|${settings.abstraction}`;
   useEffect(() => {
-    if (didFit.current === rebuildKey) return;
-    didFit.current = rebuildKey;
-    setRfNodes(initialNodes);
-    const t = setTimeout(() => fitView({ padding: 0.2, duration: 400 }), 60);
-    return () => clearTimeout(t);
-  }, [rebuildKey, fitView, initialNodes]);
+    setRfNodes(laidOut);
+    // Re-frame only when the picture really changed. Typing keeps most nodes, and
+    // yanking the viewport on every pause would make the graph unusable beside the editor.
+    const { ids, view: lastView } = shown.current;
+    const kept = laidOut.filter((n) => ids.has(n.id)).length;
+    const reframe = lastView !== view || kept < Math.max(ids.size, laidOut.length) / 2;
+    shown.current = { ids: new Set(laidOut.map((n) => n.id)), view };
+    if (!reframe) return;
+    let framed = false;
+    let attempts = 0;
+    let t = window.setTimeout(function frame() {
+      // Nodes that are not measured yet are left out of the fit, so wait for all of
+      // them (with a limit, in case the panel is hidden and never lays out).
+      const ready = laidOut.every((n) => getInternalNode(n.id)?.measured.width);
+      if (!ready && attempts++ < 60) {
+        t = window.setTimeout(frame, 50);
+        return;
+      }
+      framed = true;
+      void fitView({ padding: 0.15, duration: animate ? 400 : 0 });
+    }, 60);
+    return () => {
+      clearTimeout(t);
+      if (!framed) shown.current.view = ''; // interrupted; let the next run do it
+    };
+    // `animate` only affects how the viewport moves, not whether it should.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [laidOut, view, fitView, getInternalNode]);
 
   const rfEdges = useMemo<Edge[]>(() => {
     return edges.map((e) => ({
@@ -103,25 +128,19 @@ function Graph2DInner() {
       target: e.target,
       type: 'code',
       data: e as any,
-      animated:
-        settings.animation &&
-        e.kind === 'loop-back' ||
-        e.kind === 'recursion' ||
-        e.kind === 'control-flow',
+      animated: animate && (e.kind === 'loop-back' || e.kind === 'recursion' || e.kind === 'control-flow'),
     }));
-  }, [edges, settings.animation]);
+  }, [edges, animate]);
 
-  const onNodesChange: OnNodesChange = useCallback(
-    (changes) => {
-      setRfNodes((nds) => applyNodeChanges(changes, nds));
-    },
-    [],
-  );
+  const onNodesChange: OnNodesChange = useCallback((changes) => {
+    for (const c of changes) {
+      if (c.type === 'position' && c.dragging && c.position) dragged.current.set(c.id, c.position);
+    }
+    setRfNodes((nds) => applyNodeChanges(changes, nds));
+  }, []);
 
   const onNodeClick: NodeMouseHandler = useCallback(
-    (_ev, node) => {
-      setSelectedNodeId(node.id);
-    },
+    (_ev, node) => setSelectedNodeId(node.id),
     [setSelectedNodeId],
   );
 
@@ -133,15 +152,22 @@ function Graph2DInner() {
     [setSelectedEdgeId],
   );
 
-  // Auto-focus on selected node when setting enables it & not during exec.
+  // Bring the selected or executing node into view, but only if it is off-screen: a
+  // node the user just clicked should stay under the pointer.
+  const followId = activeNodeId ?? selectedNodeId;
   useEffect(() => {
-    if (!settings.autoFocus || !selectedNodeId || focusScopeId) return;
-    const n = rfNodes.find((nn) => nn.id === selectedNodeId);
-    if (n && settings.viewMode === '2d') {
-      // gentle center
-      // setCenter(n.position.x, n.position.y, { zoom: 1.1, duration: 400 });
-    }
-  }, [selectedNodeId, settings.autoFocus, focusScopeId, rfNodes, setCenter, settings.viewMode]);
+    const box = containerRef.current;
+    const node = followId ? getInternalNode(followId) : undefined;
+    if (!settings.autoFocus || !node || !box) return;
+    const { x, y, zoom } = getViewport();
+    const cx = node.internals.positionAbsolute.x + (node.measured.width ?? 210) / 2;
+    const cy = node.internals.positionAbsolute.y + (node.measured.height ?? 56) / 2;
+    const sx = cx * zoom + x;
+    const sy = cy * zoom + y;
+    const margin = 40;
+    if (sx > margin && sx < box.clientWidth - margin && sy > margin && sy < box.clientHeight - margin) return;
+    void setCenter(cx, cy, { zoom: Math.max(zoom, 0.6), duration: animate ? 400 : 0 });
+  }, [followId, settings.autoFocus, animate, getInternalNode, getViewport, setCenter]);
 
   const minimapColor = useCallback((n: Node) => {
     const cat = (n.data as any)?.category as keyof typeof NODE_COLORS;

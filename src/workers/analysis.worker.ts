@@ -4,14 +4,16 @@
  * a small JSON protocol (see analysisClient.ts).
  */
 
-import { runAnalysis, type AnalyzeInput } from '@/analysis/orchestrator';
+import { runAnalysis } from '@/analysis/orchestrator';
 import type { GraphView, NodeFilterKind } from '@/types/graph';
 import type { AbstractionLevel } from '@/graph/graphBuilder';
+import type { LanguageId } from '@/types/ir';
 
 export interface WorkerRequest {
   type: 'analyze';
   id: number;
-  files: { name: string; path: string; source: string }[];
+  files: { name: string; path: string; source: string; language?: string }[];
+  /** Project-level fallback hint; per-file languages take precedence. */
   language?: string;
   view: GraphView;
   filters: Record<NodeFilterKind, boolean>;
@@ -35,7 +37,17 @@ self.onmessage = (ev: MessageEvent<WorkerRequest>) => {
   const start = performance.now();
   try {
     const out = runAnalysis(
-      { files: msg.files, language: msg.language as any },
+      {
+        // Per-file language metadata goes through untouched; the project-level hint
+        // is only a fallback for files nothing else identifies.
+        files: msg.files.map((f) => ({
+          name: f.name,
+          path: f.path,
+          source: f.source,
+          language: f.language as LanguageId | undefined,
+        })),
+        language: msg.language as LanguageId | undefined,
+      },
       msg.view,
       msg.filters,
       msg.level,

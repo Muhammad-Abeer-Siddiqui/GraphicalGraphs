@@ -1,12 +1,14 @@
 import { useStore } from '@/store';
+import { useEscape } from '@/hooks/useEscape';
 import { X, Sparkles, Zap, Type, Grid3x3, Eye, Waves, Atom } from 'lucide-react';
 
 export function SettingsModal({ onClose }: { onClose: () => void }) {
   const settings = useStore((s) => s.settings);
   const setSetting = useStore((s) => s.setSetting);
+  useEscape(onClose);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onClick={onClose}>
+    <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onClick={onClose}>
       <div
         className="glass-strong max-h-[85vh] w-full max-w-[440px] overflow-y-auto rounded-2xl p-5 shadow-glow"
         onClick={(e) => e.stopPropagation()}
@@ -15,7 +17,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
           <h2 className="flex items-center gap-2 text-[15px] font-semibold text-slate-100">
             <Sparkles size={16} className="text-plasma-violet" /> Settings
           </h2>
-          <button onClick={onClose} className="rounded-md p-1 text-slate-400 hover:bg-space-700">
+          <button onClick={onClose} aria-label="Close" className="rounded-md p-1 text-slate-400 hover:bg-space-700">
             <X size={16} />
           </button>
         </div>
@@ -31,7 +33,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
           <Toggle label="Enable animations" checked={settings.animation} onChange={(v) => setSetting('animation', v)} />
           <Toggle label="Flowing particles" checked={settings.particles} onChange={(v) => setSetting('particles', v)} />
           <Toggle label="Bloom glow (3D)" checked={settings.bloom} onChange={(v) => setSetting('bloom', v)} />
-          <Toggle label="Respect reduced motion" checked={settings.reducedMotion} onChange={(v) => setSetting('reducedMotion', v)} />
+          <Toggle label="Reduce motion" checked={settings.reducedMotion} onChange={(v) => setSetting('reducedMotion', v)} />
           <RangeRow
             icon={<Zap size={13} />}
             label="Animation speed"

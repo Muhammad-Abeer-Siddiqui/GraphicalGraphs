@@ -1,49 +1,20 @@
 import { useMemo } from 'react';
 import { useStore } from '@/store';
-import { NODE_COLORS, NODE_ICONS, NODE_LABELS } from '@/components/graph/nodeVisuals';
-import type { NodeFilterKind } from '@/types/graph';
+import { NODE_COLORS, NODE_ICONS, nodeLabel } from '@/components/graph/nodeVisuals';
+import { categoryOf } from '@/graph/nodeTypes';
 
-function categoryForKind(kind: string): NodeFilterKind {
-  switch (kind) {
-    case 'method':
-    case 'function': return 'function';
-    case 'class':
-    case 'interface':
-    case 'struct':
-    case 'enum':
-    case 'type':
-    case 'object':
-    case 'module': return 'class';
-    case 'variable':
-    case 'parameter':
-    case 'pointer':
-    case 'reference':
-    case 'borrow': return 'variable';
-    case 'loop': return 'loop';
-    case 'condition': return 'condition';
-    case 'import': return 'import';
-    case 'return': return 'return';
-    case 'throw':
-    case 'try': return 'error';
-    case 'concurrency':
-    case 'external_api': return 'external';
-    default: return 'function';
-  }
-}
 import type { CodeSymbol, CodeProject, EdgeKind } from '@/types/ir';
 import {
   ArrowRight, ArrowLeft, GitFork, GitBranch, Repeat, CornerUpLeft, AlertTriangle,
   Crosshair, Eye, EyeOff, X, Sparkles, FileCode2,
 } from 'lucide-react';
 
-export function Inspector() {
+export function Inspector({ onGoToSource }: { onGoToSource?: () => void }) {
   const project = useStore((s) => s.project);
   const selectedNodeId = useStore((s) => s.selectedNodeId);
   const setSelectedNodeId = useStore((s) => s.setSelectedNodeId);
   const setFocusScopeId = useStore((s) => s.setFocusScopeId);
   const focusScopeId = useStore((s) => s.focusScopeId);
-  const setCode = useStore((s) => s.setCode);
-  const setActiveFileName = useStore((s) => s.setActiveFileName);
 
   const sym = selectedNodeId && project ? project.symbols.get(selectedNodeId) : null;
 
@@ -82,20 +53,16 @@ export function Inspector() {
     );
   }
 
-  const cat = categoryForKind(sym.kind);
+  const cat = categoryOf(sym);
   const color = NODE_COLORS[cat] ?? NODE_COLORS.function;
   const Icon = NODE_ICONS[cat] ?? NODE_ICONS.function;
-  const catLabel = NODE_LABELS[cat] ?? 'NODE';
+  const catLabel = nodeLabel(sym.kind, cat);
 
   const goToSource = () => {
-    if (!project) return;
-    const file = project.files.find((f) => f.path === sym.file);
-    if (file) {
-      setActiveFileName(file.name);
-      setCode(file.source);
-    }
-    // selection drives editor highlight
-    setSelectedNodeId(sym.id);
+    // The editor follows the selection; re-selecting makes it scroll there again.
+    setSelectedNodeId(null);
+    requestAnimationFrame(() => setSelectedNodeId(sym.id));
+    onGoToSource?.();
   };
 
   return (
@@ -150,13 +117,7 @@ export function Inspector() {
               {sym.loop.iterable && <KV k="Iterates" v={sym.loop.iterable} mono />}
               <KV
                 k="Exit"
-                v={
-                  sym.loop.condition
-                    ? `when ${sym.loop.loopKind === 'while' ? '' : 'not ('}${sym.loop.condition}${sym.loop.loopKind === 'while' ? ' becomes false' : ')'}` !== 'when '
-                      ? `when !(${sym.loop.condition})`
-                      : 'on exit'
-                    : 'on exit'
-                }
+                v={sym.loop.condition ? `when !(${sym.loop.condition})` : 'when there is nothing left, or on break'}
                 mono
               />
             </div>
@@ -197,7 +158,7 @@ export function Inspector() {
         {sym.kind === 'concurrency' && project && (
           <Section title="Concurrency" icon={<Repeat size={13} />}>
             <p className="text-[12.5px] leading-relaxed text-slate-300">
-              A concurrency primitive. Spawned tasks ({project.edges.filter((e) => e.kind === 'spawns' && e.source === sym.id).length}) run
+              A concurrency primitive. Spawned tasks ({project.edges.filter((e) => e.kind === 'spawns' && e.target === sym.id).length}) run
               independently; actual scheduling and shared-memory safety are runtime concerns not modeled here.
             </p>
           </Section>
@@ -279,7 +240,7 @@ export function Inspector() {
 
         {sym.isRecursive && (
           <div className="mt-2 flex items-center gap-2 rounded-lg border border-plasma-pink/40 bg-plasma-pink/10 px-3 py-2 text-[12px] text-plasma-pink">
-            <Repeat size={14} /> This function is recursive (calls itself).
+            <Repeat size={14} /> {sym.metadata.recursiveVia ? `Recursive through ${(sym.metadata.recursiveVia as string[]).join(' → ')}.` : 'This function is recursive (calls itself).'}
           </div>
         )}
       </div>
@@ -328,7 +289,7 @@ function RelatedEdges({ sym, project, onSelect }: { sym: CodeSymbol; project: Co
   ];
   for (const { kind, label, color } of kinds) {
     const syms = project.edges
-      .filter((e) => e.kind === kind && e.source === sym.id)
+      .filter((e) => e.kind === kind && e.source === sym.id && e.target !== sym.id)
       .map((e) => project.symbols.get(e.target))
       .filter((s): s is CodeSymbol => !!s);
     if (syms.length) rels.push({ label, color, syms });

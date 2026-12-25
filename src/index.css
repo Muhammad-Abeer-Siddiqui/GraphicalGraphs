@@ -171,6 +171,13 @@ body {
 .react-flow__background {
   background: transparent;
 }
+.react-flow {
+  --xy-controls-button-background-color: rgb(var(--space-850));
+  --xy-controls-button-background-color-hover: rgb(var(--space-700));
+  --xy-controls-button-color: rgb(var(--slate-300));
+  --xy-controls-button-color-hover: rgb(var(--slate-100));
+  --xy-controls-button-border-color: rgb(var(--space-600));
+}
 .react-flow__attribution {
   display: none;
 }

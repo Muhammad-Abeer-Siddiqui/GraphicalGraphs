@@ -59,66 +59,102 @@ function buildAdjacency(model: GraphModel) {
   return { out, inDeg };
 }
 
-/** Longest-path layering (Sugiyama-lite). */
+/**
+ * Layered layout (Sugiyama-lite): drop back edges, layer by longest path, then order
+ * each layer by the average position of its neighbours to keep edges short.
+ */
 function hierarchical(model: GraphModel, dir: 'lr' | 'tb'): Record<string, Position> {
-  const { out, inDeg } = buildAdjacency(model);
   const pos: Record<string, Position> = {};
-  const layer = new Map<string, number>();
+  const index = new Map(model.nodes.map((n, i) => [n.id, i]));
+  const { out } = buildAdjacency({
+    ...model,
+    edges: model.edges.filter((e) => e.source !== e.target && e.kind !== 'loop-back' && e.kind !== 'recursion'),
+  });
 
-  // longest-path layer assignment via Kahn topological-ish order
-  const indegCopy = new Map(inDeg);
-  const queue: string[] = [];
-  for (const n of model.nodes) {
-    if ((indegCopy.get(n.id) ?? 0) === 0) {
-      layer.set(n.id, 0);
-      queue.push(n.id);
-    }
-  }
-  const order: string[] = [];
-  let guard = 0;
-  while (queue.length && guard++ < model.nodes.length * 4) {
-    const id = queue.shift()!;
-    order.push(id);
-    for (const t of out.get(id) ?? []) {
-      const L = Math.max(layer.get(id) ?? 0, (layer.get(t) ?? 0));
-      layer.set(t, L + 1);
-      indegCopy.set(t, (indegCopy.get(t) ?? 1) - 1);
-      if ((indegCopy.get(t) ?? 0) <= 0) queue.push(t);
-    }
-  }
-  // Any nodes not reached (cycles) start at layer 0
-  for (const n of model.nodes) {
-    if (!layer.has(n.id)) layer.set(n.id, 0);
-  }
-
-  // group by layer
-  const layers = new Map<number, string[]>();
-  for (const n of model.nodes) {
-    const L = layer.get(n.id) ?? 0;
-    const arr = layers.get(L) ?? [];
-    arr.push(n.id);
-    layers.set(L, arr);
-  }
-
-  const xGap = dir === 'lr' ? 280 : NODE_W + 70;
-  const yGap = dir === 'tb' ? 130 : NODE_H + 50;
-
-  for (const [L, ids] of layers) {
-    ids.sort();
-    ids.forEach((id, i) => {
-      if (dir === 'lr') {
-        pos[id] = { x: L * xGap, y: i * yGap - (ids.length * yGap) / 2 };
-      } else {
-        pos[id] = { x: i * xGap - (ids.length * xGap) / 2, y: L * yGap };
+  // Depth-first search from the roots; an edge into a node still on the stack closes a
+  // cycle, and layering has to ignore it or everything after it ends up in one row.
+  const hasParent = new Set<string>();
+  for (const targets of out.values()) for (const t of targets) hasParent.add(t);
+  const down = new Map<string, string[]>(model.nodes.map((n) => [n.id, []]));
+  const state = new Map<string, 'open' | 'done'>();
+  const finished: string[] = [];
+  const visit = (root: string) => {
+    if (state.has(root)) return;
+    state.set(root, 'open');
+    const stack = [{ id: root, next: out.get(root)!.values() }];
+    while (stack.length) {
+      const top = stack[stack.length - 1];
+      const step = top.next.next();
+      if (step.done) {
+        state.set(top.id, 'done');
+        finished.push(top.id);
+        stack.pop();
+        continue;
       }
-    });
+      if (state.get(step.value) === 'open') continue; // back edge
+      down.get(top.id)!.push(step.value);
+      if (!state.has(step.value)) {
+        state.set(step.value, 'open');
+        stack.push({ id: step.value, next: out.get(step.value)!.values() });
+      }
+    }
+  };
+  for (const n of model.nodes) if (!hasParent.has(n.id)) visit(n.id);
+  for (const n of model.nodes) visit(n.id);
+
+  // Reverse finishing order is topological, so one pass gives the longest path.
+  const layer = new Map<string, number>();
+  const up = new Map<string, string[]>(model.nodes.map((n) => [n.id, []]));
+  for (const id of finished.reverse()) {
+    const L = layer.get(id) ?? 0;
+    layer.set(id, L);
+    for (const t of down.get(id)!) {
+      layer.set(t, Math.max(layer.get(t) ?? 0, L + 1));
+      up.get(t)!.push(id);
+    }
+  }
+
+  const layers: string[][] = [];
+  for (const n of model.nodes) (layers[layer.get(n.id)!] ??= []).push(n.id);
+
+  // Barycentre sweeps. Slots are centred so layers of different sizes line up.
+  const slot = new Map<string, number>();
+  const place = (ids: string[]) => ids.forEach((id, i) => slot.set(id, i - (ids.length - 1) / 2));
+  layers.forEach(place);
+  const sweep = (ids: string[], neighbours: Map<string, string[]>) => {
+    const key = new Map(ids.map((id) => {
+      const ns = neighbours.get(id)!;
+      return [id, ns.length ? ns.reduce((sum, n) => sum + slot.get(n)!, 0) / ns.length : slot.get(id)!];
+    }));
+    ids.sort((a, b) => key.get(a)! - key.get(b)! || index.get(a)! - index.get(b)!);
+    place(ids);
+  };
+  for (let round = 0; round < 4; round++) {
+    for (let L = 1; L < layers.length; L++) sweep(layers[L], up);
+    for (let L = layers.length - 2; L >= 0; L--) sweep(layers[L], down);
+  }
+  for (let L = 1; L < layers.length; L++) sweep(layers[L], up);
+
+  // Wrap very wide layers so a flat file does not become one endless row.
+  const maxPerRow = Math.max(dir === 'lr' ? 14 : 8, Math.ceil(Math.sqrt(model.nodes.length) * 1.6));
+  const along = dir === 'lr' ? NODE_H + 50 : NODE_W + 70;
+  const across = dir === 'lr' ? 280 : 130;
+  let row = 0;
+  for (const ids of layers) {
+    for (let i = 0; i < ids.length; i += maxPerRow) {
+      const part = ids.slice(i, i + maxPerRow);
+      part.forEach((id, k) => {
+        const a = (k - (part.length - 1) / 2) * along;
+        pos[id] = dir === 'lr' ? { x: row * across, y: a } : { x: a, y: row * across };
+      });
+      row++;
+    }
   }
   return pos;
 }
 
 /** Simple force-directed layout with a fixed seed. */
 function force(model: GraphModel): Record<string, Position> {
-  const { out } = buildAdjacency(model);
   const pos: Record<string, Position> = {};
   const nodes = model.nodes;
   const N = nodes.length;
@@ -132,7 +168,8 @@ function force(model: GraphModel): Record<string, Position> {
     pos[n.id] = { x: Math.cos(a) * r, y: Math.sin(a) * r };
   });
 
-  const iters = Math.min(300, 40 + N * 4);
+  // Repulsion is O(N²) per step, so spend a fixed budget rather than a fixed step count.
+  const iters = Math.max(20, Math.min(300, 40 + N * 4, Math.floor(12_000_000 / Math.max(1, N * N))));
   const k = 220; // ideal distance
   for (let it = 0; it < iters; it++) {
     const disp: Record<string, { x: number; y: number }> = {};
@@ -181,7 +218,7 @@ function force(model: GraphModel): Record<string, Position> {
 }
 
 function radial(model: GraphModel): Record<string, Position> {
-  const { out, inDeg } = buildAdjacency(model);
+  const { out } = buildAdjacency(model);
   // center = node with most outgoing edges (or a root)
   let center = model.nodes[0]?.id ?? '';
   let best = -1;
@@ -212,8 +249,11 @@ function radial(model: GraphModel): Record<string, Position> {
   }
 
   const pos: Record<string, Position> = {};
-  for (const [r, ids] of byRing) {
-    const radius = r * 240;
+  let radius = 0;
+  for (const r of [...byRing.keys()].sort((a, b) => a - b)) {
+    const ids = byRing.get(r)!;
+    // Each ring is wide enough for its nodes not to overlap.
+    if (r > 0) radius = Math.max(radius + 240, (ids.length * (NODE_W + 30)) / (Math.PI * 2));
     ids.forEach((id, i) => {
       const a = (i / ids.length) * Math.PI * 2;
       pos[id] = { x: Math.cos(a) * radius, y: Math.sin(a) * radius };
@@ -226,7 +266,7 @@ function radial(model: GraphModel): Record<string, Position> {
 function circular(model: GraphModel): Record<string, Position> {
   const pos: Record<string, Position> = {};
   const N = model.nodes.length;
-  const R = Math.max(200, N * 26);
+  const R = Math.max(200, (N * (NODE_W + 20)) / (Math.PI * 2));
   model.nodes.forEach((n, i) => {
     const a = (i / Math.max(1, N)) * Math.PI * 2;
     pos[n.id] = { x: Math.cos(a) * R, y: Math.sin(a) * R };

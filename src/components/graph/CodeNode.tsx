@@ -1,46 +1,56 @@
-import { memo } from 'react';
-import { Handle, Position, type NodeProps } from '@xyflow/react';
+import { memo, useEffect } from 'react';
+import { Handle, Position, useUpdateNodeInternals, type NodeProps } from '@xyflow/react';
 import type { GraphNodeData } from '@/types/graph';
-import { NODE_COLORS, NODE_ICONS, NODE_LABELS } from './nodeVisuals';
+import { NODE_COLORS, NODE_ICONS, nodeLabel } from './nodeVisuals';
 import { useStore } from '@/store';
+import { useExecutionHighlight } from '@/graph/executionHighlight';
 
 function CodeNodeInner({ data, selected, id }: NodeProps) {
   const d = data as unknown as GraphNodeData;
   const color = NODE_COLORS[d.category] ?? '#4d7dff';
   const Icon = NODE_ICONS[d.category] ?? NODE_ICONS.function;
-  const label = NODE_LABELS[d.category] ?? 'NODE';
+  const label = nodeLabel(d.kind, d.category);
 
-  const { settings, selectedNodeId, executionStepIndex, executionTrace, focusScopeId } = useStore();
+  // Narrow selectors: a node must not re-render because, say, the code changed.
+  const nodeLabels = useStore((s) => s.settings.nodeLabels);
+  const reduced = useStore((s) => s.settings.reducedMotion);
+  const layout = useStore((s) => s.settings.layout);
+  const isSelected = useStore((s) => s.selectedNodeId === id);
+  const focusScopeId = useStore((s) => s.focusScopeId);
   const onSelect = useStore((s) => s.setSelectedNodeId);
 
-  // execution highlight
-  const execNodeId = executionStepIndex >= 0 && executionTrace ? executionTrace.steps[executionStepIndex]?.nodeId : null;
-  const onPath = execNodeId === id;
-  const pathSet = new Set(executionTrace?.steps.map((s) => s.nodeId) ?? []);
-  const dimmedByExec = executionTrace && executionTrace.steps.length > 0 && !pathSet.has(id) && execNodeId !== null;
+  // Execution highlight, resolved against the *rendered* graph: steps reference
+  // symbol ids, which are the node ids here. When the active step has no visible
+  // node, `dimEnabled` stays false so the graph is never dimmed into nothing.
+  const highlight = useExecutionHighlight();
+  const onPath = highlight.activeNodeId === id;
+  const dimmedByExec = highlight.dimEnabled && !highlight.pathNodeIds.has(id);
 
   // focus-mode dimming
   const focused = focusScopeId != null;
   const isFocusTarget = focusScopeId === id;
-  const inFocusSet = useStore((s) => (s.focusScopeId ? s.project?.symbols.get(s.focusScopeId) : null));
   const dimByFocus = focused && !isFocusTarget && !isAncestorOf(id, focusScopeId, useStore.getState().project);
 
-  const active = selected || selectedNodeId === id;
-  const reduced = settings.reducedMotion;
+  const active = selected || isSelected;
+
+  // Edges leave and enter along the direction the layout flows.
+  const vertical = layout === 'hierarchical' || layout === 'top-bottom';
+  const updateNodeInternals = useUpdateNodeInternals();
+  useEffect(() => updateNodeInternals(id), [id, vertical, updateNodeInternals]);
 
   return (
     <div
       className="group relative select-none"
+      data-exec-active={onPath ? 'true' : undefined}
+      data-exec-dimmed={dimmedByExec ? 'true' : undefined}
       onClick={(e) => {
         e.stopPropagation();
         onSelect(id);
       }}
       style={{ opacity: dimmedByExec || dimByFocus ? 0.22 : 1 }}
     >
-      {!focused && <Handle type="target" position={Position.Left} className="!bg-transparent !border-none" />}
-      {!focused && <Handle type="source" position={Position.Right} className="!bg-transparent !border-none" />}
-      {focused && <Handle type="target" position={Position.Top} className="!bg-transparent !border-none" />}
-      {focused && <Handle type="source" position={Position.Bottom} className="!bg-transparent !border-none" />}
+      <Handle type="target" position={vertical ? Position.Top : Position.Left} className="!bg-transparent !border-none" />
+      <Handle type="source" position={vertical ? Position.Bottom : Position.Right} className="!bg-transparent !border-none" />
 
       <div
         className={[
@@ -77,7 +87,7 @@ function CodeNodeInner({ data, selected, id }: NodeProps) {
           <div className="truncate text-[12.5px] font-medium text-slate-100" title={d.label}>
             {d.label}
           </div>
-          {settings.nodeLabels !== false && d.sublabel && (
+          {nodeLabels && d.sublabel && (
             <div className="truncate font-mono text-[10px] text-slate-400">{d.sublabel}</div>
           )}
         </div>

@@ -14,6 +14,7 @@ const cfg: CLikeConfig = {
   preprocessor: true,
   classKeyword: 'class',
   structKeyword: 'struct',
+  extraClassKeywords: ['union'],
   enumKeyword: 'enum',
   typeKeyword: 'typedef',
   namespaceKeyword: 'namespace',

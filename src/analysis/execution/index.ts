@@ -2,18 +2,50 @@
  * Execution simulation.
  *
  * Produces an ordered ExecutionTrace from a function's CFG by performing a bounded
- * traversal that expands loops up to a configurable iteration cap and unrolls
- * recursion up to a depth cap (never infinite). The trace drives the "RUN" animation:
- * each step highlights a node and the edge traversed to reach it.
+ * traversal that expands loops up to a configurable iteration cap and always follows
+ * both sides of a branch. The trace drives the "RUN" animation: each step highlights
+ * a node and the edge traversed to reach it.
+ *
+ * Recursion is *not* expanded: a recursive call is replayed as its call-site symbol
+ * and the trace stays inside the one CFG, so `maxRecursionDepth` is accepted but has
+ * no effect today (see `SimOpts`).
+ *
+ * Id contract: a step carries the *symbol* it represents (`symbolId`), which is the
+ * same id the graph builder uses for nodes, plus the *graph* edge id it traverses
+ * (`edgeId`) resolved against the project's edges. CFG block/edge ids are internal
+ * and stay in `cfgBlockId`/`cfgEdgeId` so they can never be mistaken for renderable
+ * ids by the UI.
  */
 
-import type { CodeProject } from '@/types/ir';
+import type { CodeProject, EdgeKind } from '@/types/ir';
 import type { ExecutionTrace, ExecutionStep } from '@/types/graph';
 import { buildCFG, type ControlFlowGraph } from '../controlFlow';
 
 interface SimOpts {
+  /** How many times a loop body is replayed before the exit path is taken. */
   maxLoopIterations?: number;
+  /** Accepted for API compatibility: recursion is not expanded yet, so this is unused. */
   maxRecursionDepth?: number;
+}
+
+/** Index of the project's edges, so CFG edges can be mapped onto renderable edges. */
+interface GraphEdgeIndex {
+  /** `${source}->${target}#${kind}` → first matching project edge id. */
+  byKind: Map<string, string>;
+  /** `${source}->${target}#${kind}#${label}` → first matching project edge id. */
+  byKindAndLabel: Map<string, string>;
+}
+
+function indexGraphEdges(project: CodeProject): GraphEdgeIndex {
+  const byKind = new Map<string, string>();
+  const byKindAndLabel = new Map<string, string>();
+  for (const e of project.edges) {
+    const base = `${e.source}->${e.target}#${e.kind}`;
+    if (!byKind.has(base)) byKind.set(base, e.id);
+    const labelled = `${base}#${e.label ?? ''}`;
+    if (!byKindAndLabel.has(labelled)) byKindAndLabel.set(labelled, e.id);
+  }
+  return { byKind, byKindAndLabel };
 }
 
 export function buildTrace(
@@ -22,17 +54,17 @@ export function buildTrace(
   opts: SimOpts = {},
 ): ExecutionTrace {
   const maxLoop = opts.maxLoopIterations ?? 4;
-  const maxRec = opts.maxRecursionDepth ?? 4;
 
   const cfg = buildCFG(project, functionId);
   if (!cfg) return { steps: [] };
 
   const steps: ExecutionStep[] = [];
-  const visitedEdges = new Set<string>();
   let index = 0;
 
   const graph: ControlFlowGraph = cfg;
   const blockById = new Map(graph.blocks.map((b) => [b.id, b]));
+  const cfgEdgeById = new Map(graph.edges.map((e) => [e.id, e]));
+  const graphEdgeIndex = indexGraphEdges(project);
   const outEdges = new Map<string, typeof graph.edges>();
   for (const e of graph.edges) {
     const arr = outEdges.get(e.source) ?? [];
@@ -40,78 +72,115 @@ export function buildTrace(
     outEdges.set(e.source, arr);
   }
 
-  const pushStep = (nodeId: string, edgeId?: string, label?: string, desc?: string) => {
-    const b = blockById.get(nodeId);
+  /**
+   * Map a CFG edge to the project edge that shares its endpoints and kind, so the
+   * renderer can highlight a real graph edge. Self edges and merge-only edges have
+   * no renderable counterpart and resolve to `undefined`.
+   */
+  const resolveEdgeId = (cfgEdgeId?: string): string | undefined => {
+    if (!cfgEdgeId) return undefined;
+    const e = cfgEdgeById.get(cfgEdgeId);
+    if (!e) return undefined;
+    const source = blockById.get(e.source)?.symbolId;
+    const target = blockById.get(e.target)?.symbolId;
+    if (!source || !target || source === target) return undefined;
+    const base = `${source}->${target}#${e.kind}`;
+    return (
+      graphEdgeIndex.byKindAndLabel.get(`${base}#${e.label ?? ''}`) ??
+      graphEdgeIndex.byKind.get(base)
+    );
+  };
+
+  const pushStep = (blockId: string, cfgEdgeId?: string, label?: string, desc?: string) => {
+    const b = blockById.get(blockId);
     steps.push({
       index: index++,
-      nodeId,
-      edgeId,
+      symbolId: b?.symbolId ?? null,
+      edgeId: resolveEdgeId(cfgEdgeId),
+      cfgBlockId: blockId,
+      cfgEdgeId,
       label: label ?? b?.label ?? 'step',
       description: desc ?? defaultDesc(b?.kind ?? ''),
     });
   };
 
-  // We simulate by walking from entry, expanding loops a bounded number of times.
-  // Use a recursive step-able visitor with loop iteration counters keyed by block id.
-  const loopCount = new Map<string, number>();
-  // stack of (block, incomingEdge) to process
-  const stack: { block: string; edge?: string; depth: number }[] = [
-    { block: graph.blocks[0].id, depth: 0 },
-  ];
   const MAX_STEPS = 400;
-  const seenPath = new Set<string>();
 
-  while (stack.length && steps.length < MAX_STEPS) {
-    const cur = stack.pop()!;
-    const key = `${cur.block}#${cur.depth}`;
-    if (seenPath.has(key)) continue;
-    seenPath.add(key);
-
-    const b = blockById.get(cur.block);
-    if (!b) continue;
-
-    pushStep(cur.block, cur.edge, b.label, defaultDesc(b.kind));
-
-    const outs = outEdges.get(cur.block) ?? [];
-
-    // For a condition: pick true first (then false on a later expansion). We approximate
-    // by visiting true branch, then push false branch to continue straight-line flow.
-    if (b.kind === 'condition') {
-      const trueE = outs.find((e) => e.kind === 'true-branch');
-      const falseE = outs.find((e) => e.kind === 'false-branch');
-      if (falseE) stack.push({ block: falseE.target, edge: falseE.id, depth: cur.depth });
-      if (trueE) stack.push({ block: trueE.target, edge: trueE.id, depth: cur.depth });
-      continue;
-    }
-
-    if (b.kind === 'loop') {
-      const count = loopCount.get(cur.block) ?? 0;
-      if (count < maxLoop) {
-        loopCount.set(cur.block, count + 1);
-        const bodyE = outs.find((e) => e.kind === 'loop-body');
-        const exitE = outs.find((e) => e.kind === 'false-branch' || e.kind === 'control-flow');
-        const mergeE = outs.find((e) => e.kind === 'control-flow' && e.label === undefined);
-        // visit body then re-enter condition (up to maxLoop)
-        if (bodyE) stack.push({ block: bodyE.target, edge: bodyE.id, depth: cur.depth });
-        // after body, loop-back returns to this block — emulate by pushing condition again
-        stack.push({ block: cur.block, edge: undefined, depth: cur.depth });
-        // exit path
-        if (exitE) stack.push({ block: exitE.target, edge: exitE.id, depth: cur.depth });
-      } else {
-        // exhausted iterations: follow exit only
-        const exitE = outs.find((e) => e.kind === 'false-branch');
-        if (exitE) stack.push({ block: exitE.target, edge: exitE.id, depth: cur.depth });
-      }
-      continue;
-    }
-
-    // default: follow first control-flow edge
-    const cf = outs.find((e) => e.kind === 'control-flow' || e.kind === 'loop-body');
-    if (cf) {
-      stack.push({ block: cf.target, edge: cf.id, depth: cur.depth });
-      continue;
-    }
+  /** Merge block that closes each condition/loop: identified by its owning symbol. */
+  const mergeOf = new Map<string, string>();
+  for (const b of graph.blocks) {
+    if (b.kind === 'merge') mergeOf.set(b.symbolId, b.id);
   }
+
+  const findOut = (blockId: string, kind: EdgeKind) =>
+    (outEdges.get(blockId) ?? []).find((e) => e.kind === kind);
+
+  const findLoopBack = (conditionId: string) =>
+    graph.edges.find((e) => e.kind === 'loop-back' && e.target === conditionId);
+
+  /** Synthetic exit block created last by `buildCFG`; it terminates the path. */
+  const exitBlockId = graph.blocks[graph.blocks.length - 1].id;
+
+  /**
+   * Walk the CFG from `blockId`, emitting a step per block. `stopAt` is the merge
+   * block that ends the current structured region: we stop *on* it (without
+   * stepping) so the caller can continue after every branch has been replayed.
+   *
+   * Conditions over-approximate: both branches are replayed (there is no value
+   * evaluation), so the animation shows every path the code can take. Loops are
+   * unrolled at most `maxLoop` times through their loop-back edge.
+   */
+  const exec = (blockId: string, incomingEdge: string | undefined, stopAt?: string): void => {
+    let cur: string | undefined = blockId;
+    let edge = incomingEdge;
+    let guard = 0;
+
+    while (cur && steps.length < MAX_STEPS && guard++ < MAX_STEPS) {
+      if (cur === stopAt) return;
+      const b = blockById.get(cur);
+      if (!b) return;
+
+      pushStep(cur, edge, b.label, defaultDesc(b.kind));
+
+      if (cur === exitBlockId) return;
+
+      if (b.kind === 'condition') {
+        const mergeId = mergeOf.get(b.symbolId);
+        const trueE = findOut(cur, 'true-branch');
+        const falseE = findOut(cur, 'false-branch');
+        if (trueE) exec(trueE.target, trueE.id, mergeId);
+        if (falseE) exec(falseE.target, falseE.id, mergeId);
+        if (!mergeId) return;
+        cur = mergeId;
+        edge = falseE?.id ?? trueE?.id;
+        continue;
+      }
+
+      if (b.kind === 'loop') {
+        const exitId = mergeOf.get(b.symbolId);
+        const bodyE = findOut(cur, 'loop-body');
+        const exitE = findOut(cur, 'false-branch');
+        const backE = findLoopBack(cur);
+        // Unroll: condition, body, (loop-back to) condition, body, ...
+        for (let i = 0; bodyE && i < maxLoop && steps.length < MAX_STEPS; i++) {
+          exec(bodyE.target, bodyE.id, exitId);
+          if (steps.length >= MAX_STEPS) return;
+          if (i + 1 < maxLoop) pushStep(cur, backE?.id, b.label, defaultDesc(b.kind));
+        }
+        if (!exitId) return;
+        cur = exitId;
+        edge = exitE?.id;
+        continue;
+      }
+
+      const cf = findOut(cur, 'control-flow');
+      if (!cf) return;
+      cur = cf.target;
+      edge = cf.id;
+    }
+  };
+
+  exec(graph.blocks[0].id, undefined);
 
   return { steps };
 }

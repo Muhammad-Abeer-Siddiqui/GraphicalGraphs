@@ -7,10 +7,8 @@
  * symbol + `spawns` edge) and `chan` send/recv (best-effort).
  */
 
-import { makeCLikeParser, CLikeParser, type CLikeConfig } from './cLikeBase';
+import { CLikeParser, toSourceParser, type CLikeConfig, type ScopeKind } from './cLikeBase';
 import type { LanguageId } from '@/types/ir';
-import type { Tok, Cursor } from './tokens';
-import { sliceText, matchingBraceOffset } from './tokens';
 
 const cfg: CLikeConfig = {
   language: 'go' as LanguageId,
@@ -22,6 +20,8 @@ const cfg: CLikeConfig = {
   typeKeyword: 'type',
   importKeyword: 'import',
   spawnKeyword: 'go',
+  functionKeyword: 'func',
+  extraSwitchKeywords: ['select'],
   ifKeyword: 'if',
   elseKeyword: 'else',
   forKeyword: 'for',
@@ -36,128 +36,151 @@ const cfg: CLikeConfig = {
     'func', 'package', 'import', 'type', 'struct', 'interface', 'var', 'const',
     'map', 'chan', 'string', 'int', 'int32', 'int64', 'uint', 'byte', 'rune',
     'float64', 'bool', 'error', 'any',
-    // 'go' and 'defer' are handled in visitSpecial; removed from typePrefixes
-    // to prevent the base parser's advance loop from consuming them prematurely.
   ],
 };
 
 class GoParser extends CLikeParser {
   constructor() {
     super(cfg);
+    this.modifiers = new Set(); // Go has none; `const` introduces a declaration.
   }
 
-  /**
-   * Go methods carry a receiver: `func (r *T) Name(...)` or `func (r T) Name(...)`.
-   * The receiver type names the struct, so we parent the method under that struct and
-   * tag it as a method (not a free function).
-   */
-  protected parseStatement(parentId: string, scopeKind: 'file' | 'class' | 'function' | 'block' | 'namespace'): boolean {
-    if (this.matchesKeyword('func')) {
-      const start = this.cursor() as Cursor;
-      // Is there a receiver? Look for `func (` (the `(` immediately after `func`).
-      let j = this.pos + 1;
-      while (j < this.toks.length && this.toks[j].type !== 'op' && this.toks[j].type !== 'name') j++;
-      if (this.toks[j]?.type === 'op' && this.toks[j].value === '(') {
-        // Extract the receiver type name — the last name before the closing `)`.
-        let recvType = '';
-        let k = j + 1;
-        while (k < this.toks.length && !(this.toks[k].type === 'op' && this.toks[k].value === ')')) {
-          const t = this.toks[k];
-          if (t.type === 'name') recvType = t.value; // last name seen is the type
-          k++;
-        }
-        // Position at the method name (first name after the receiver `)`).
-        let namePos = k + 1;
-        while (namePos < this.toks.length && this.toks[namePos].type !== 'op' && this.toks[namePos].type !== 'name') namePos++;
-        const nameTok = this.toks[namePos];
-        if (nameTok && nameTok.type === 'name') {
-          const structId = this.nameIndex.get(recvType);
-          const methodParent = structId ?? parentId;
-          this.pos = namePos;
-          this.parseFunctionLike(methodParent, true, nameTok.value, start);
-          return true;
-        }
-      }
-    }
-    return super.parseStatement(parentId, scopeKind);
+  /** Go parameters read `name Type`; `a, b int` shares one type. */
+  protected paramName(from: number, to: number): string | null {
+    const t = this.tok(from);
+    return from < to && t.type === 'name' ? t.value : null;
   }
 
-  /** Go `type X struct {…}` / `type X interface {…}` become struct/interface symbols, not plain type aliases. */
-  protected tryParseTypeAlias(parentId: string): boolean {
-    const start = this.cursor();
-    this.pos++; // type
-    const nameTok = this.peek();
-    if (nameTok.type !== 'name') return false;
-    const name = nameTok.value;
-    this.pos++;
-    let kind: 'type' | 'struct' | 'interface' = 'type';
-    if (this.isOp('=')) {
-      this.pos++;
-      while (!this.atEnd() && !this.isOp(';') && !this.isOp('{') && !this.isOp('}')) this.pos++;
-    }
-    if (this.matchesKeyword(this.cfg.structKeyword)) { kind = 'struct'; this.pos++; }
-    else if (this.matchesKeyword(this.cfg.interfaceKeyword)) { kind = 'interface'; this.pos++; }
-    const id = this.newId(kind === 'struct' ? 'struct' : kind === 'interface' ? 'iface' : 'type');
-    this.addSymbol({ id, kind, name, range: this.range(start, this.cursor()), parentId, params: [], metadata: {} });
-    this.addEdge(parentId, id, 'contains');
-    this.nameIndex.set(name, id);
-    if (this.isOp('{')) {
-      const closeIdx = matchingBraceOffset(this.toks, this.pos);
-      this.pos = closeIdx + 1;
-    }
-    if (this.isOp(';')) this.pos++;
+  protected parseKeywordFunction(parentId: string, scope: ScopeKind, start: number): boolean {
+    // Methods carry a receiver: `func (r *T) Name(...)`. They belong to T.
+    if (!this.opAt(this.pos + 1, '(')) return super.parseKeywordFunction(parentId, scope, start);
+    const close = this.closeOf(this.pos + 1);
+    const nameTok = this.tok(close + 1);
+    if (nameTok.type !== 'name' || !this.opAt(close + 2, '(')) return false;
+    let owner = '';
+    for (let i = this.pos + 2; i < close; i = this.next(i)) if (this.tok(i).type === 'name') owner = this.tok(i).value;
+    this.parseFunctionAt(this.typeIndex.get(owner) ?? parentId, nameTok.value, close + 2, start, true);
     return true;
   }
 
-  protected visitSpecial(parentId: string, _scopeKind: string): boolean {
-    if (this.matchesKeyword('go')) {
-      const start = this.cursor() as Cursor;
-      this.pos++; // go
-      // find the call name: could be `f()`, `go func(){}()`, or `go worker(x)`
-      let depth = 0;
-      let callee = '';
-      let sawParen = false;
-      const target = this.peek();
-      if (target.type === 'name') {
-        callee = target.value;
-        this.pos++;
-      } else if (target.value === 'func') {
-        callee = '(anon-goroutine)';
-      }
-      // consume the rest of the spawn expression
-      while (!this.atEnd() && !this.isOp(';') && !this.isOp('{')) {
-        const t = this.peek();
-        if (t.type === 'op' && t.value === '(') { sawParen = true; depth++; }
-        else if (t.type === 'op' && t.value === ')') { depth--; if (depth === 0 && sawParen) { this.pos++; break; } }
-        this.pos++;
-      }
-      const id = this.newId('conc');
-      this.addSymbol({
-        id, kind: 'concurrency', name: `go ${callee}()`, range: this.range(start, this.cursor()),
-        parentId, metadata: { spawn: 'goroutine', callee },
+  /** `type X struct {…}` / `type X interface {…}` / grouped `type ( … )`. */
+  protected parseTypeAlias(parentId: string, start: number): boolean {
+    this.pos++; // type
+    if (this.isOp('(')) {
+      const close = this.closeOf(this.pos);
+      this.pos++;
+      this.within(close, () => {
+        while (!this.atEnd()) if (!this.parseTypeSpec(parentId, this.pos)) this.pos++;
       });
-      this.addEdge(parentId, id, 'contains');
-      this.addEdge(parentId, id, 'spawns', callee, 'high', `Spawns goroutine '${callee}'`);
-      if (this.isOp(';')) this.pos++;
+      this.pos = Math.min(this.limit, close + 1);
       return true;
     }
-    if (this.matchesKeyword('defer')) {
-      this.pos++;
-      // skip the deferred call
-      this.parseExpressionStatement(parentId);
+    return this.parseTypeSpec(parentId, start);
+  }
+
+  private parseTypeSpec(parentId: string, start: number): boolean {
+    if (this.peek().type !== 'name') return false;
+    const name = this.peek().value;
+    const end = this.statementEnd(this.pos);
+    let i = this.pos + 1;
+    if (this.opAt(i, '[') && this.tok(this.next(i)).type === 'name') i = this.next(i); // type parameters
+    const kw = this.tok(i).value;
+    const kind = kw === 'struct' ? 'struct' : kw === 'interface' ? 'interface' : 'type';
+    const sym = this.emit(kind === 'type' ? 'type' : 'cls', kind, name, start, end, parentId, { params: [] });
+    this.typeIndex.set(name, sym.id);
+    this.finish(end);
+    return true;
+  }
+
+  protected parseImport(parentId: string): void {
+    const start = this.pos;
+    this.pos++;
+    const grouped = this.isOp('(');
+    const end = grouped ? this.closeOf(this.pos) : this.statementEnd(this.pos);
+    for (let i = this.pos; i < end; i++) {
+      if (this.tok(i).type === 'string') this.addImport(parentId, this.tok(i).value.replace(/["`]/g, ''), grouped ? i : start, i + 1);
+    }
+    this.pos = Math.min(this.limit, grouped ? end + 1 : end);
+  }
+
+  protected visitSpecial(parentId: string, _scope: ScopeKind): boolean {
+    if (this.isKw('var') || this.isKw('const')) return this.parseVarDecl(parentId);
+    if (this.isKw('go')) return this.parseSpawn(parentId);
+    if (this.isKw('defer')) {
+      const end = this.statementEnd(this.pos);
+      this.captureCalls(parentId, this.pos + 1, end);
+      this.finish(end);
       return true;
+    }
+    // `name := func(…) {…}` is a named function in all but syntax.
+    if (this.peek().type === 'name' && this.opAt(this.pos + 1, ':=') && this.tok(this.pos + 2).value === 'func' && this.opAt(this.pos + 3, '(')) {
+      const close = this.closeOf(this.pos + 3);
+      if (this.opAt(this.findBody(close + 1), '{')) {
+        const outer = this.varIndex;
+        this.parseFunctionAt(parentId, this.peek().value, this.pos + 3, this.pos, false);
+        this.varIndex = outer;
+        return true;
+      }
     }
     return false;
   }
+
+  /** `var x T = v`, `const ( A = iota … )`. */
+  private parseVarDecl(parentId: string): boolean {
+    const start = this.pos;
+    const kind = this.peek().value;
+    this.pos++;
+    const spec = (from: number, end: number, rangeFrom: number) => {
+      const eq = this.findAssign(from, end);
+      for (const [a, b] of this.splitCommas(from, eq < 0 ? end : eq)) {
+        if (b > a && this.tok(a).type === 'name' && this.tok(a).value !== '_') {
+          const sym = this.emit('var', 'variable', this.tok(a).value, rangeFrom, end, parentId,
+            { metadata: { kind, value: eq < 0 ? '' : this.text(eq + 1, end) } });
+          this.varIndex.set(sym.name, sym.id);
+        }
+      }
+      if (eq >= 0) this.captureCalls(parentId, eq + 1, end);
+    };
+    if (this.isOp('(')) {
+      const close = this.closeOf(this.pos);
+      this.pos++;
+      this.within(close, () => {
+        while (!this.atEnd()) {
+          const end = Math.max(this.pos + 1, this.statementEnd(this.pos));
+          spec(this.pos, end, this.pos);
+          this.finish(end);
+        }
+      });
+      this.pos = Math.min(this.limit, close + 1);
+    } else {
+      const end = this.statementEnd(this.pos);
+      spec(this.pos, end, start);
+      this.finish(end);
+    }
+    return true;
+  }
+
+  /** `go worker(x)` / `go func() { … }()`. */
+  private parseSpawn(parentId: string): boolean {
+    const start = this.pos;
+    const end = this.statementEnd(start);
+    this.pos++;
+    const isLiteral = this.isKw('func');
+    let paren = this.pos;
+    while (paren < end && !this.opAt(paren, '(')) paren++;
+    const callee = isLiteral ? 'func' : this.text(this.pos, paren);
+    const sym = this.emit('conc', 'concurrency', `go ${callee}()`, start, end, parentId, { metadata: { spawn: 'goroutine', callee } });
+    this.addEdge(parentId, sym.id, 'spawns', callee, 'high', `Spawns goroutine '${callee}'`);
+    const body = isLiteral ? this.findBody(this.next(paren)) : -1;
+    if (body >= 0 && this.opAt(body, '{')) {
+      this.pos = body;
+      this.parseBlock(sym.id, 'function');
+    } else {
+      this.captureCalls(sym.id, this.pos, end);
+    }
+    this.finish(end);
+    return true;
+  }
 }
 
-export const goParser: import('./types').SourceParser = {
-  language: 'go',
-  parse(source: string, filePath: string): import('./types').ParserResult {
-    try {
-      return new GoParser().parse(source, filePath);
-    } catch (e) {
-      return { symbols: [], edges: [], diagnostics: [{ level: 'error', message: `Parser crashed: ${e instanceof Error ? e.message : String(e)}` }] };
-    }
-  },
-};
+export const goParser = toSourceParser('go', () => new GoParser());

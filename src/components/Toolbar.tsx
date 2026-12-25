@@ -7,6 +7,8 @@ import {
   SkipBack, SkipForward, RotateCcw, Layers, Filter, Box, Maximize2, Sun, Moon,
   Settings2, Grid3x3,
 } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { searchSymbols } from '@/utils/search';
 import { NodeTypesPopover } from '@/components/graph/NodeTypesPopover';
 
 const VIEWS: { id: GraphView; label: string; icon: React.ReactNode }[] = [
@@ -46,10 +48,9 @@ export function Toolbar({ onExport, onShare, onSettings }: { onExport: (e: React
   const executionStepIndex = useStore((s) => s.executionStepIndex);
   const setExecutionRunning = useStore((s) => s.setExecutionRunning);
   const setExecutionStepIndex = useStore((s) => s.setExecutionStepIndex);
-  const searchQuery = useStore((s) => s.searchQuery);
 
   return (
-    <div className="flex flex-wrap items-center gap-2 border-b border-space-700 bg-space-900/70 px-3 py-2 backdrop-blur">
+    <div className="relative z-20 flex flex-wrap items-center gap-2 border-b border-space-700 bg-space-900/70 px-3 py-2 backdrop-blur">
       {/* View mode 2D/3D */}
       <Segmented
         options={[
@@ -126,7 +127,7 @@ export function Toolbar({ onExport, onShare, onSettings }: { onExport: (e: React
           >
             {executionRunning ? <Pause size={13} /> : <Play size={13} />}
           </button>
-          <button onClick={() => setExecutionStepIndex(-1)} className="rounded-md p-1 text-slate-400 hover:bg-space-700" title="Restart">
+          <button onClick={() => setExecutionStepIndex(0)} className="rounded-md p-1 text-slate-400 hover:bg-space-700" title="Restart">
             <SkipBack size={13} />
           </button>
           <button
@@ -157,16 +158,7 @@ export function Toolbar({ onExport, onShare, onSettings }: { onExport: (e: React
       )}
 
       <div className="ml-auto hidden items-center gap-2 lg:flex">
-        {/* Search */}
-        <div className="relative">
-          <Search size={13} className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-500" />
-          <input
-            value={searchQuery}
-            onChange={(e) => setSearchQuerySafe(e.target.value)}
-            placeholder="Find symbol…"
-            className="w-40 rounded-md border border-space-600 bg-space-850 py-1 pl-7 pr-2 text-[12px] text-slate-200 outline-none placeholder:text-slate-600 focus:border-plasma-blue/50"
-          />
-        </div>
+        <FindSymbol />
 
         <button onClick={onShare} className="flex items-center gap-1 rounded-md border border-space-600 px-2 py-1 text-[11px] text-slate-300 hover:bg-space-700" title="Share link">
           <Share2 size={13} /> Share
@@ -187,8 +179,53 @@ export function Toolbar({ onExport, onShare, onSettings }: { onExport: (e: React
   );
 }
 
-function setSearchQuerySafe(q: string) {
-  useStore.getState().setSearchQuery(q);
+/** Quick symbol lookup: type to list matches, Enter jumps to the first. */
+function FindSymbol() {
+  const project = useStore((s) => s.project);
+  const query = useStore((s) => s.searchQuery);
+  const setQuery = useStore((s) => s.setSearchQuery);
+  const setSelectedNodeId = useStore((s) => s.setSelectedNodeId);
+  const [focused, setFocused] = useState(false);
+  const matches = focused && query.trim() ? searchSymbols(project, query, 8) : [];
+
+  const pick = (id: string) => {
+    setSelectedNodeId(id);
+    setQuery('');
+  };
+
+  return (
+    <div className="relative" onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}>
+      <Search size={13} className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-500" />
+      <input
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && matches[0]) pick(matches[0].id);
+          if (e.key === 'Escape') setQuery('');
+        }}
+        placeholder="Find symbol…"
+        aria-label="Find symbol"
+        className="w-40 rounded-md border border-space-600 bg-space-850 py-1 pl-7 pr-2 text-[12px] text-slate-200 outline-none placeholder:text-slate-600 focus:border-plasma-blue/50"
+      />
+      {focused && query.trim() && (
+        <div className="absolute right-0 top-full z-30 mt-1 w-64 rounded-lg border border-space-600 bg-space-850 p-1 shadow-glow">
+          {matches.map((s) => (
+            <button
+              key={s.id}
+              // Keep focus in the input, or the list closes before the click lands.
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => pick(s.id)}
+              className="flex w-full items-center gap-2 rounded px-2 py-1 text-left text-[12px] text-slate-200 hover:bg-space-700"
+            >
+              <span className="min-w-0 truncate font-mono">{s.name}</span>
+              <span className="ml-auto shrink-0 text-[10px] text-slate-500">{s.kind} :{s.range.lineStart}</span>
+            </button>
+          ))}
+          {!matches.length && <div className="px-2 py-1 text-[11px] text-slate-500">No match</div>}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function Divider() {
@@ -245,12 +282,32 @@ function Select({ value, onChange, options, icon }: { value: string; onChange: (
 }
 
 function FilterMenu({ filters, setFilter, setAll }: { filters: Record<NodeFilterKind, boolean>; setFilter: (k: NodeFilterKind, v: boolean) => void; setAll: (v: boolean) => void }) {
+  // Hover opens it for a mouse; the click toggle is for touch and keyboard.
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (!ref.current?.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
   return (
-    <div className="relative group">
-      <button className="flex items-center gap-1 rounded-md border border-space-600 px-2 py-1 text-[11px] text-slate-300 hover:bg-space-700">
+    <div ref={ref} className="relative group">
+      <button aria-expanded={open} onClick={() => setOpen(!open)} className="flex items-center gap-1 rounded-md border border-space-600 px-2 py-1 text-[11px] text-slate-300 hover:bg-space-700">
         <Filter size={13} /> Types
       </button>
-      <div className="absolute right-0 top-full z-30 mt-1 hidden w-52 rounded-lg border border-space-600 bg-space-850 p-2 shadow-glow group-hover:block">
+      <div className={`absolute right-0 top-full z-30 w-52 pt-1 lg:left-0 lg:right-auto group-hover:block ${open ? '' : 'hidden'}`}
+      ><div className="rounded-lg border border-space-600 bg-space-850 p-2 shadow-glow">
         <div className="mb-1 flex justify-between px-1 text-[10px] text-slate-500">
           <button className="hover:text-slate-300" onClick={() => setAll(true)}>All</button>
           <button className="hover:text-slate-300" onClick={() => setAll(false)}>None</button>
@@ -259,11 +316,12 @@ function FilterMenu({ filters, setFilter, setAll }: { filters: Record<NodeFilter
           {FILTER_META.map((f) => (
             <button
               key={f.key}
+              aria-pressed={filters[f.key]}
               onClick={() => setFilter(f.key, !filters[f.key])}
-              className="flex items-center gap-1.5 rounded px-1.5 py-1 text-[11px] hover:bg-space-700"
+              className="flex items-center gap-1.5 rounded px-1.5 py-1 text-left text-[11px] hover:bg-space-700"
             >
               <span
-                className="h-2.5 w-2.5 rounded-sm border"
+                className="h-2.5 w-2.5 shrink-0 rounded-sm border"
                 style={{
                   background: filters[f.key] ? f.color : 'transparent',
                   borderColor: f.color,
@@ -273,7 +331,7 @@ function FilterMenu({ filters, setFilter, setAll }: { filters: Record<NodeFilter
             </button>
           ))}
         </div>
-      </div>
+      </div></div>
     </div>
   );
 }

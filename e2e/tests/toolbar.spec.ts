@@ -55,7 +55,7 @@ test.describe('Toolbar Controls', () => {
   test('should open filter menu on hover', async ({ editorPage, page }) => {
     const filterBtn = page.locator('button', { hasText: 'Types' }).first();
     await filterBtn.hover();
-    await expect(page.locator('[class*="absolute"][class*="right-0"]').first()).toBeVisible();
+    await expect(page.locator('button', { hasText: 'Loops' })).toBeVisible();
   });
 
   test('should have node types legend', async ({ editorPage, page }) => {

@@ -8,8 +8,8 @@
  * unified entry/exit. The CFG is what the execution-mode animation replays.
  */
 
-import type { CodeProject, CodeSymbol, CodeEdge, EdgeKind } from '@/types/ir';
-import { uid } from '@/utils/id';
+import type { CodeProject, CodeSymbol, EdgeKind } from '@/types/ir';
+import { hashId, uid } from '@/utils/id';
 
 export interface CFGBlock {
   id: string;
@@ -33,110 +33,145 @@ export interface ControlFlowGraph {
   edges: CFGEdge[];
 }
 
-const ORDER_KIND_PRIORITY = (k: string): number => {
-  switch (k) {
-    case 'condition': return 2;
-    case 'loop': return 2;
-    case 'return': return 1;
-    case 'throw': return 1;
-    default: return 0;
-  }
-};
-
 /**
  * Build a CFG for a single function. We keep the function's own children (including
  * nested conditions/loops) and order them by source position.
  */
 export function buildCFG(project: CodeProject, functionId: string): ControlFlowGraph | null {
   const fn = project.symbols.get(functionId);
-  if (!fn) return null;
+  // Only callables have a control flow: a file/class/variable symbol id yields no CFG.
+  if (!fn || (fn.kind !== 'function' && fn.kind !== 'method')) return null;
 
   const children = orderedChildren(project, functionId, new Set([functionId]));
   const blocks: CFGBlock[] = [];
   const edges: CFGEdge[] = [];
-  const blockBySymbol = new Map<string, string>();
 
-  const makeBlock = (sym: CodeSymbol): string => {
+  const makeBlock = (sym: CodeSymbol, label = sym.name, kind = sym.kind): string => {
     const id = uid('cfg');
-    blocks.push({ id, symbolId: sym.id, label: sym.name, kind: sym.kind });
-    blockBySymbol.set(sym.id, id);
+    blocks.push({ id, symbolId: sym.id, label, kind });
     return id;
   };
 
-  const entryId = makeBlock({ ...fn, kind: 'function', name: `▶ ${fn.name}` } as CodeSymbol);
-  let prev = entryId;
+  const makeMerge = (sym: CodeSymbol, label: string): string => {
+    const id = uid('cfg');
+    blocks.push({ id, symbolId: sym.id, label, kind: 'merge' });
+    return id;
+  };
 
-  const visit = (sym: CodeSymbol, fromBlock: string): string => {
+  /** One edge per (source, target) transition: branch/loop kinds replace the plain
+   * control-flow edge for the same hop instead of duplicating it. */
+  const connect = (source: string, target: string, kind: EdgeKind, label?: string, back = false): void => {
+    if (source === target) return;
+    edges.push({ id: uid('ce'), source, target, kind, label, ...(back ? { back: true } : {}) });
+  };
+
+  /**
+   * Visit a symbol and everything nested beneath it, entering from `fromBlock` via
+   * an edge of `kind`. Returns the last block reached on this path (the block a
+   * follow-up statement should connect from).
+   */
+  const visit = (sym: CodeSymbol, fromBlock: string, kind: EdgeKind = 'control-flow', label?: string): string => {
     const block = makeBlock(sym);
-    edges.push({ id: uid('ce'), source: fromBlock, target: block, kind: 'control-flow' });
+    connect(fromBlock, block, kind, label);
 
-    let last = block;
     const kids = orderedChildren(project, sym.id, new Set());
 
     if (sym.kind === 'condition') {
-      // true branch: first child; false branch: remaining children
-      const trueChild = kids[0];
-      const falseChildren = kids.slice(1);
-      const mergeId = uid('cfg');
-      blocks.push({ id: mergeId, symbolId: sym.id, label: `continue`, kind: 'merge' });
-      blockBySymbol.set(`${sym.id}:merge`, mergeId);
+      const { trueKids, falseKids } = partitionBranches(sym, kids);
+      const mergeId = makeMerge(sym, 'continue');
 
-      if (trueChild) {
-        const endTrue = visit(trueChild, block);
-        edges.push({ id: uid('ce'), source: block, target: endTrue, kind: 'true-branch', label: 'true' });
-        edges.push({ id: uid('ce'), source: endTrue, target: mergeId, kind: 'control-flow' });
-      } else {
-        edges.push({ id: uid('ce'), source: block, target: mergeId, kind: 'true-branch', label: 'true' });
-      }
-      if (falseChildren.length) {
-        let fFrom = block;
-        let lastFalseEnd: string | null = null;
-        for (const fc of falseChildren) {
-          const endFalse = visit(fc, fFrom);
-          edges.push({ id: uid('ce'), source: fFrom, target: endFalse, kind: 'false-branch', label: 'false' });
-          lastFalseEnd = endFalse;
-        }
-        if (lastFalseEnd) edges.push({ id: uid('ce'), source: lastFalseEnd, target: mergeId, kind: 'control-flow' });
-      } else {
-        edges.push({ id: uid('ce'), source: block, target: mergeId, kind: 'false-branch', label: 'false' });
-      }
+      const trueEnd = visitChain(trueKids, block, 'true-branch', 'true');
+      const falseEnd = visitChain(falseKids, block, 'false-branch', 'false');
+      // An empty branch goes straight to the merge from the condition itself.
+      if (trueEnd === block) connect(block, mergeId, 'true-branch', 'true');
+      else connect(trueEnd, mergeId, 'control-flow');
+      if (falseEnd === block) connect(block, mergeId, 'false-branch', 'false');
+      else connect(falseEnd, mergeId, 'control-flow');
       return mergeId;
     }
 
     if (sym.kind === 'loop') {
-      // body = first child; update/continue = rest
-      const bodyChild = kids[0];
-      const rest = kids.slice(1);
-      const bodyId = bodyChild ? visit(bodyChild, block) : block;
-      edges.push({ id: uid('ce'), source: block, target: bodyId, kind: 'loop-body', label: 'body' });
-      // loop back to condition block
-      edges.push({ id: uid('ce'), source: bodyId, target: block, kind: 'loop-back', label: 'next', back: true });
-      // exit from loop (false path) -> merge
-      const mergeId = uid('cfg');
-      blocks.push({ id: mergeId, symbolId: sym.id, label: 'loop exit', kind: 'merge' });
-      edges.push({ id: uid('ce'), source: block, target: mergeId, kind: 'false-branch', label: 'exit' });
-      for (const r of rest) {
-        const endR = visit(r, mergeId);
-        edges.push({ id: uid('ce'), source: mergeId, target: endR, kind: 'control-flow' });
-      }
-      return mergeId;
+      const { bodyKids, restKids } = partitionLoopBody(sym, kids);
+      const exitId = makeMerge(sym, 'loop exit');
+
+      const bodyEnd = visitChain(bodyKids, block, 'loop-body', 'body');
+      if (bodyEnd !== block) connect(bodyEnd, block, 'loop-back', 'next', true);
+      connect(block, exitId, 'false-branch', 'exit');
+      const restEnd = visitChain(restKids, exitId);
+      return restEnd;
     }
 
     // generic: sequential children
-    for (const k of kids) {
-      last = visit(k, last);
-    }
-    return last;
+    return visitChain(kids, block);
   };
 
-  for (const child of children) {
-    prev = visit(child, prev);
-  }
+  /** Visit `kids` in source order, chained head-to-tail. `kind`/`label` describe the
+   * edge onto the first child; the rest are plain sequential control flow. */
+  const visitChain = (kids: CodeSymbol[], fromBlock: string, kind: EdgeKind = 'control-flow', label?: string): string => {
+    let prev = fromBlock;
+    kids.forEach((kid, i) => {
+      prev = visit(kid, prev, i === 0 ? kind : 'control-flow', i === 0 ? label : undefined);
+    });
+    return prev;
+  };
 
-  const exitId = makeBlock({ ...fn, kind: 'return', name: `■ exit` } as CodeSymbol);
-  edges.push({ id: uid('ce'), source: prev, target: exitId, kind: 'control-flow' });
+  const bodyEnd = visitChain(children, makeBlock(fn, `▶ ${fn.name}`, 'function'));
+  const exitId = makeBlock(fn, `■ exit`, 'return');
+  connect(bodyEnd, exitId, 'control-flow');
 
   return { functionId, blocks, edges };
+}
+
+/**
+ * Split a condition's children into its `if` body and its `else` body / else-if chain.
+ *
+ * Parsers that record precise `condition.trueRange`/`falseRange` (JS/TS, the C-like
+ * base, Python) get exact attribution: every statement of a multi-statement branch
+ * stays in that branch and keeps its source order. A parser that only records the
+ * condition header falls back to the positional split (first child = `if` body, the
+ * rest = `else`).
+ */
+function partitionBranches(sym: CodeSymbol, kids: CodeSymbol[]): { trueKids: CodeSymbol[]; falseKids: CodeSymbol[] } {
+  const trueRange = sym.condition?.trueRange;
+  const falseRange = sym.condition?.falseRange;
+  const within = (child: CodeSymbol, range = trueRange): boolean =>
+    !!range && child.range.start >= range.start && child.range.end <= range.end;
+
+  const trueKids: CodeSymbol[] = [];
+  const falseKids: CodeSymbol[] = [];
+  const unassigned: CodeSymbol[] = [];
+  for (const kid of kids) {
+    if (within(kid, trueRange)) trueKids.push(kid);
+    else if (within(kid, falseRange)) falseKids.push(kid);
+    else unassigned.push(kid);
+  }
+
+  if (!trueKids.length && !falseKids.length) {
+    return { trueKids: kids.slice(0, 1), falseKids: kids.slice(1) };
+  }
+  // Children we could not place (e.g. an else-chain marker outside both ranges)
+  // follow the false branch, which is where such markers live.
+  if (unassigned.length) falseKids.push(...unassigned);
+  return { trueKids, falseKids };
+}
+
+/**
+ * Split a loop's children into its body and anything after the body (a `for` update
+ * clause or statements the parser attached to the loop symbol). Uses
+ * `loop.bodyRange` when the parser records a real body span.
+ */
+function partitionLoopBody(sym: CodeSymbol, kids: CodeSymbol[]): { bodyKids: CodeSymbol[]; restKids: CodeSymbol[] } {
+  const bodyRange = sym.loop?.bodyRange;
+  const bodyKids: CodeSymbol[] = [];
+  const restKids: CodeSymbol[] = [];
+  for (const kid of kids) {
+    const inBody = !!bodyRange && kid.range.start >= bodyRange.start && kid.range.end <= bodyRange.end;
+    (inBody ? bodyKids : restKids).push(kid);
+  }
+  if (!bodyKids.length && kids.length) {
+    return { bodyKids: kids.slice(0, 1), restKids: kids.slice(1) };
+  }
+  return { bodyKids, restKids };
 }
 
 function orderedChildren(project: CodeProject, id: string, exclude: Set<string>): CodeSymbol[] {
@@ -146,8 +181,13 @@ function orderedChildren(project: CodeProject, id: string, exclude: Set<string>)
     .filter((c) => !exclude.has(c))
     .map((c) => project.symbols.get(c))
     .filter((s): s is CodeSymbol => !!s)
-    .sort((a, b) => a.range.start - b.range.start);
+    .sort((a, b) => execOrder(a) - execOrder(b));
   return kids;
+}
+
+/** Source position, unless the parser recorded that a symbol runs earlier (header calls). */
+function execOrder(s: CodeSymbol): number {
+  return typeof s.metadata.order === 'number' ? s.metadata.order : s.range.start;
 }
 
 /** List all top-level functions that have a CFG (for execution mode selection). */
@@ -157,29 +197,30 @@ export function listFunctions(project: CodeProject): CodeSymbol[] {
 
 /** Build CFGs for every function (used to enrich the project with control-flow edges). */
 export function enrichWithCFG(project: CodeProject): void {
+  const keyOf = (source: string, target: string, kind: EdgeKind, label?: string) => `${source}>${target}>${kind}>${label ?? ''}`;
+  const seen = new Set(project.edges.map((e) => keyOf(e.source, e.target, e.kind, e.label)));
   for (const fn of listFunctions(project)) {
     const cfg = buildCFG(project, fn.id);
     if (!cfg) continue;
     // Convert CFG edges to project edges (symbol-level), so the 2D graph can show CF.
+    const blockById = new Map(cfg.blocks.map((b) => [b.id, b]));
     for (const e of cfg.edges) {
-      const sSym = cfg.blocks.find((b) => b.id === e.source)?.symbolId;
-      const tSym = cfg.blocks.find((b) => b.id === e.target)?.symbolId;
-      if (!sSym || !tSym || sSym === tSym) {
-        // skip self/merge-only
-        if (sSym === tSym) continue;
-      }
-      if (sSym && tSym) {
-        project.edges.push({
-          id: uid('edge'),
-          source: sSym,
-          target: tSym,
-          kind: e.kind,
-          label: e.label,
-          direction: e.back ? 'back' : 'forward',
-          confidence: 'medium',
-        });
-      }
+      const sSym = blockById.get(e.source)?.symbolId;
+      const tSym = blockById.get(e.target)?.symbolId;
+      // Self edges (a condition merging into itself) have no renderable counterpart.
+      if (!sSym || !tSym || sSym === tSym) continue;
+      const key = keyOf(sSym, tSym, e.kind, e.label);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      project.edges.push({
+        id: `edge_${hashId(key)}`,
+        source: sSym,
+        target: tSym,
+        kind: e.kind,
+        label: e.label,
+        direction: e.back ? 'back' : 'forward',
+        confidence: 'medium',
+      });
     }
-    (fn as any)._cfg = cfg;
   }
 }

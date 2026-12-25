@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { useEscape } from '@/hooks/useEscape';
 import { Image, FileJson, Download } from 'lucide-react';
 
 /** Dropdown menu for export options (PNG of the graph / JSON of the analysis). */
@@ -8,6 +9,7 @@ export function ExportMenu({ anchor, onClose, onPick }: {
   onPick: (kind: 'png' | 'json') => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
+  useEscape(onClose);
 
   useEffect(() => {
     const handler = (e: MouseEvent) => {

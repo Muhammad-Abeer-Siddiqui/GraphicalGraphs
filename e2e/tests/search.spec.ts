@@ -19,8 +19,7 @@ test.describe('Search Functionality', () => {
 
   test('should close search panel on escape', async ({ editorPage, page }) => {
     await editorPage.openSearch();
-    // SearchPanel doesn't handle Escape; close by clicking backdrop
-    await page.locator('.fixed.inset-0').first().click({ position: { x: 5, y: 5 } });
+    await page.keyboard.press('Escape');
     await expect(page.locator('input[placeholder*="Search symbols"]')).not.toBeVisible();
   });
 

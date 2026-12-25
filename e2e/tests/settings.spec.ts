@@ -27,8 +27,7 @@ test.describe('Settings Modal', () => {
   test('should close settings modal on escape', async ({ editorPage, page }) => {
     await editorPage.openSettings();
     
-    // Press escape — SettingsModal doesn't handle Escape, close via backdrop click
-    await page.click('.fixed.inset-0', { position: { x: 5, y: 5 }, force: true });
+    await page.keyboard.press('Escape');
     
     // Modal should be hidden
     await expect(page.locator('.glass-strong').first()).not.toBeVisible();

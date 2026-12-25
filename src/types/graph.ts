@@ -79,11 +79,24 @@ export interface GraphModel {
   edges: GraphEdgeData[];
 }
 
-/** A single step in the simulated execution trace. */
+/**
+ * A single step in the simulated execution trace.
+ *
+ * `symbolId` is the stable contract with the renderers: it is the symbol behind
+ * the step, which is exactly the id used for graph nodes (`GraphNodeData.id`).
+ * CFG block/edge ids are internal to the analysis layer and are kept separately
+ * so a trace can be inspected without confusing them for renderable ids.
+ */
 export interface ExecutionStep {
   index: number;
-  nodeId: string; // graph node id that is "active"
-  edgeId?: string; // edge traversed to reach it
+  /** Symbol backing this step; equals the graph node id when that symbol is rendered. */
+  symbolId: string | null;
+  /** Graph edge id traversed to reach this step, when a matching graph edge exists. */
+  edgeId?: string;
+  /** Internal CFG block id (never a graph node id). */
+  cfgBlockId: string;
+  /** Internal CFG edge id (never a graph edge id). */
+  cfgEdgeId?: string;
   label: string;
   description: string;
 }

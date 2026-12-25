@@ -13,6 +13,7 @@ const cfg: CLikeConfig = {
   language: 'java' as LanguageId,
   classKeyword: 'class',
   structKeyword: 'struct',
+  extraClassKeywords: ['record'],
   interfaceKeyword: 'interface',
   enumKeyword: 'enum',
   importKeyword: 'import',

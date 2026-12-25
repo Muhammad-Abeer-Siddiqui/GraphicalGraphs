@@ -14,7 +14,7 @@ import {
   type DecorationSet,
   type ViewUpdate,
 } from '@codemirror/view';
-import { StateField, StateEffect, RangeSetBuilder } from '@codemirror/state';
+import { StateField, StateEffect, RangeSetBuilder, Transaction } from '@codemirror/state';
 import { useStore } from '@/store';
 import { defaultLightThemeOption } from '@uiw/react-codemirror';
 import { SUPPORTED_LANGUAGES } from '@/analysis/language/detect';
@@ -39,6 +39,8 @@ const highlightField = StateField.define<DecorationSet>({
     if (!eff) return deco.map(tr.changes);
     const range = eff.value;
     if (!range) return Decoration.none;
+    // The range comes from the last analysis; the text may have shrunk since.
+    if (range.start > tr.state.doc.length) return Decoration.none;
     const lineStart = tr.state.doc.lineAt(range.start);
     const lineEnd = tr.state.doc.lineAt(Math.min(range.end, tr.state.doc.length));
     const builder = new RangeSetBuilder<Decoration>();
@@ -232,13 +234,11 @@ export function CodeEditor({ onChange }: { onChange?: (code: string) => void }) 
   const code = useStore((s) => s.code);
   const language = useStore((s) => s.language);
   const activeFileName = useStore((s) => s.activeFileName);
-  const setCode = useStore((s) => s.setCode);
   const project = useStore((s) => s.project);
   const selectedNodeId = useStore((s) => s.selectedNodeId);
   const setSelectedNodeId = useStore((s) => s.setSelectedNodeId);
   const fontSize = useStore((s) => s.settings.codeFontSize);
   const editorTheme = useStore((s) => s.settings.theme);
-  const setLanguage = useStore((s) => s.setLanguage);
 
   const cmRef = useRef<ReactCodeMirrorRef>(null);
 
@@ -266,7 +266,6 @@ export function CodeEditor({ onChange }: { onChange?: (code: string) => void }) 
 
   const onLanguageChange = useCallback(
     (next: string) => {
-      setLanguage(next);
       const name = useStore.getState().activeFileName;
       const ext =
         next === 'python' ? '.py'
@@ -280,52 +279,65 @@ export function CodeEditor({ onChange }: { onChange?: (code: string) => void }) 
           : next === 'csharp' ? '.cs'
           : '.js';
       const base = name.replace(/\.(js|jsx|ts|tsx|mjs|cjs|py|json|c|h|cpp|cc|cxx|hpp|hxx|java|go|rs|cs)$/i, '') || 'main';
-      const newName = base + ext;
       const current = useStore.getState().files;
+      let newName = base + ext;
+      for (let n = 2; current.some((f) => f.path === newName && f.path !== name); n++) newName = `${base}-${n}${ext}`;
       const updated = current.map((f) =>
         f.path === name ? { ...f, name: newName, path: newName, language: next } : f,
       );
-      useStore.setState({ files: updated, activeFileName: newName });
+      useStore.setState({ files: updated, activeFileName: newName, language: next });
       // Re-run analysis through the existing onChange flow (language is now
       // derived from the renamed extension, so detection agrees with the choice).
       onChange?.(useStore.getState().code);
     },
-    [setLanguage, onChange],
+    [onChange],
   );
+
+  /** The selection the editor itself made, which must not scroll the text under the caret. */
+  const ownSelection = useRef<string | null>(null);
+
   useEffect(() => {
     const view = cmRef.current?.view;
-    if (!view || !project || !selectedNodeId) {
-      view?.dispatch({ effects: setHighlight.of(null) });
+    const sym = selectedNodeId ? project?.symbols.get(selectedNodeId) : undefined;
+    if (sym && sym.file !== activeFileName) {
+      // Selected in the graph, but it lives in another file: open that one.
+      const file = useStore.getState().files.find((f) => f.path === sym.file);
+      if (file) useStore.setState({ activeFileName: file.name, language: file.language, code: file.source });
       return;
     }
-    const sym = project.symbols.get(selectedNodeId);
+    if (!view) return;
     if (!sym) {
       view.dispatch({ effects: setHighlight.of(null) });
       return;
     }
-    view.dispatch({ effects: setHighlight.of({ start: sym.range.start, end: sym.range.end }) });
-  }, [selectedNodeId, project]);
+    const effects: StateEffect<unknown>[] = [setHighlight.of({ start: sym.range.start, end: sym.range.end })];
+    if (ownSelection.current !== sym.id && sym.range.start <= view.state.doc.length) {
+      effects.push(EditorView.scrollIntoView(sym.range.start, { y: 'start', yMargin: 60 }));
+    }
+    view.dispatch({ effects });
+  }, [selectedNodeId, project, activeFileName]);
 
   // Two-way sync: clicking a line in the editor selects the deepest symbol there.
   const onUpdate = useCallback(
     (vu: ViewUpdate) => {
-      if (!project) return;
-      if (!vu.docChanged && !vu.selectionSet) return;
+      // Only the user moving the caret counts. Loading another file moves it too, and
+      // while typing the known ranges no longer match the text.
+      if (!project || vu.docChanged || !vu.selectionSet) return;
+      if (!vu.transactions.some((t) => t.annotation(Transaction.userEvent)?.startsWith('select'))) return;
       const offset = vu.state.selection.main.from;
       let best: { id: string; size: number } | null = null;
       for (const sym of project.symbols.values()) {
-        if (sym.range.start <= offset && offset <= sym.range.end) {
+        if (sym.file === activeFileName && sym.range.start <= offset && offset <= sym.range.end) {
           const size = sym.range.end - sym.range.start;
-          if (!best || size < best.size) {
-            best = { id: sym.id, size };
-          }
+          if (!best || size < best.size) best = { id: sym.id, size };
         }
       }
       if (best && best.id !== selectedNodeId) {
+        ownSelection.current = best.id;
         setSelectedNodeId(best.id);
       }
     },
-    [project, selectedNodeId, setSelectedNodeId],
+    [project, selectedNodeId, activeFileName, setSelectedNodeId],
   );
 
   return (
@@ -354,10 +366,8 @@ export function CodeEditor({ onChange }: { onChange?: (code: string) => void }) 
           value={code}
           theme={editorTheme === 'light' ? defaultLightThemeOption : oneDark}
           extensions={extensions}
-          onChange={(val) => {
-            setCode(val);
-            onChange?.(val);
-          }}
+          onChange={onChange}
+          height="100%"
           basicSetup={{ lineNumbers: true, foldGutter: true, highlightActiveLine: true, autocompletion: false }}
           style={{ height: '100%', fontSize: `${fontSize}px` }}
           onUpdate={onUpdate}
