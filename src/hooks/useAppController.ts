@@ -17,7 +17,13 @@ import { buildTrace } from '@/analysis/execution';
 import { listFunctions } from '@/analysis/controlFlow';
 import type { SampleProject } from '@/samples';
 import type { CodeProject, LanguageId } from '@/types/ir';
-import { detectLanguageFromPath, detectLanguageFromContent, isLanguageSupported } from '@/analysis/language/detect';
+import {
+  detectLanguageConfidently,
+  detectLanguageFromContent,
+  detectLanguageFromPath,
+  isLanguageSupported,
+} from '@/analysis/language/detect';
+import { extensionsFor } from '@/analysis/language/registry';
 
 type SourceFile = { name: string; path: string; source: string; language: string };
 
@@ -84,17 +90,21 @@ export function useAppController() {
   const onCodeChange = useCallback((code: string) => {
     const { activeFileName, files } = useStore.getState();
     const previous = activeFileName || 'main.js';
+    const existing = files.find((f) => f.path === previous);
     let active = previous;
-    // The blank editor is called main.js only for want of a better name. Assembly put
-    // into it is unmistakable, and hopeless to read as JavaScript.
-    if (files.length <= 1 && active === 'main.js' && detectLanguageFromContent(code) === 'assembly') active = 'main.asm';
+    // The blank editor is called main.js only for want of a better name, so code that is
+    // plainly in another language renames it. Code that was so before this change and is
+    // still called main.js was given that name by the user, who then has the last word.
+    if (files.length <= 1 && active === 'main.js') {
+      const plain = detectLanguageConfidently(code);
+      if (plain && plain !== detectLanguageConfidently(existing?.source ?? '')) active = `main${extensionsFor(plain)[0]}`;
+    }
     // When the filename gives no usable language hint, sniff the content instead — this
     // is what makes pasted Python/JSON parse correctly instead of as JavaScript.
     //
     // Only the *active* file's language is recomputed; every other file keeps the
     // language it was loaded with, so a mixed-language project survives editing.
     const detected = languageOf(active, code);
-    const existing = files.find((f) => f.path === previous);
     const language = detected !== 'unknown' ? detected : existing?.language ?? 'javascript';
     const file = { name: active, path: active, source: code, language };
     const next = existing ? files.map((f) => (f === existing ? { ...file, name: active === previous ? f.name : active } : f)) : [...files, file];

@@ -125,3 +125,47 @@ test.describe('Assembly', () => {
     await expect(page.locator('select[title="Select language"]')).toHaveValue('assembly');
   });
 });
+
+test.describe('Blank editor', () => {
+  const PYTHON = 'def gamma(n):\n    for i in range(n):\n        print(i)\n    return n\n';
+  const language = (page: Page) => page.locator('select[title="Select language"]');
+
+  /** Put text into the blank editor the way a paste does, in one go. */
+  async function paste(page: Page, text: string): Promise<void> {
+    await page.goto('/');
+    await page.getByRole('button', { name: /blank editor/ }).click();
+    await page.locator('.cm-content').click();
+    await page.locator('.cm-content').evaluate((el, data) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData('text/plain', data);
+      el.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+    }, text);
+    await expect(page.locator('.cm-content')).toContainText(text.split('\n')[0]);
+  }
+
+  test('recognises pasted Python', async ({ page }) => {
+    await paste(page, PYTHON);
+    await expect(language(page)).toHaveValue('python');
+    await expect(fileName(page)).toHaveText('main.py');
+    await expect(node(page, 'gamma')).toHaveCount(1);
+  });
+
+  test('leaves pasted JavaScript as it is', async ({ page }) => {
+    await paste(page, FILES['a.js']);
+    await expect(node(page, 'alpha')).toHaveCount(1);
+    await expect(language(page)).toHaveValue('javascript');
+    await expect(fileName(page)).toHaveText('main.js');
+  });
+
+  test('a language picked by hand outranks the guess', async ({ page }) => {
+    await paste(page, PYTHON);
+    await expect(language(page)).toHaveValue('python');
+    await language(page).selectOption('javascript');
+    await expect(fileName(page)).toHaveText('main.js');
+    await page.locator('.cm-content').click();
+    await page.keyboard.press('Control+End');
+    await page.keyboard.type('x');
+    await expect(page.locator('.cm-content')).toContainText('x');
+    await expect(language(page)).toHaveValue('javascript');
+  });
+});
