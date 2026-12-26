@@ -19,7 +19,8 @@ import { StateField, StateEffect, RangeSetBuilder, Transaction } from '@codemirr
 import { useStore } from '@/store';
 import { defaultLightThemeOption } from '@uiw/react-codemirror';
 import { SUPPORTED_LANGUAGES } from '@/analysis/language/detect';
-import { LANGUAGE_REGISTRY } from '@/analysis/language/registry';
+import { LANGUAGE_REGISTRY, extensionsFor } from '@/analysis/language/registry';
+import type { LanguageId } from '@/types/ir';
 
 /** Colours assembly of any syntax; the parser does the real reading. */
 const assembly = StreamLanguage.define<{ inBlock: boolean; seenWord: boolean }>({
@@ -312,18 +313,7 @@ export function CodeEditor({ onChange }: { onChange?: (code: string) => void }) 
   const onLanguageChange = useCallback(
     (next: string) => {
       const name = useStore.getState().activeFileName;
-      const ext =
-        next === 'python' ? '.py'
-          : next === 'json' ? '.json'
-          : next === 'typescript' ? '.ts'
-          : next === 'c' ? '.c'
-          : next === 'cpp' ? '.cpp'
-          : next === 'java' ? '.java'
-          : next === 'go' ? '.go'
-          : next === 'rust' ? '.rs'
-          : next === 'csharp' ? '.cs'
-          : next === 'assembly' ? '.asm'
-          : '.js';
+      const ext = extensionsFor(next as LanguageId)[0];
       const base = name.replace(/\.(js|jsx|ts|tsx|mjs|cjs|py|json|c|h|cpp|cc|cxx|hpp|hxx|java|go|rs|cs|asm|s|nasm|masm)$/i, '') || 'main';
       const current = useStore.getState().files;
       let newName = base + ext;
