@@ -9,6 +9,7 @@ import { javaParser } from './javaParser';
 import { goParser } from './goParser';
 import { rustParser } from './rustParser';
 import { csharpParser } from './csharpParser';
+import { asmParser } from './asmParser';
 
 const registry: Record<string, SourceParser> = {
   javascript: jsParser,
@@ -21,6 +22,7 @@ const registry: Record<string, SourceParser> = {
   go: goParser,
   rust: rustParser,
   csharp: csharpParser,
+  assembly: asmParser,
 };
 
 export function getParser(lang: LanguageId): SourceParser | null {

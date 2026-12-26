@@ -22,7 +22,7 @@ export class LandingPage {
     this.heroTitle = page.locator('h1');
     this.heroSubtitle = page.locator('text=Paste any source file');
     this.featureBadges = page.locator('text=Call graphs').locator('..');
-    this.languageTabs = page.locator('button').filter({ hasText: /JavaScript|TypeScript|Python|C\+\+|Java|Go|Rust|C#|JSON/ });
+    this.languageTabs = page.locator('button').filter({ hasText: /JavaScript|TypeScript|Python|C\+\+|Java|Go|Rust|C#|Assembly|JSON/ });
     this.exampleCards = page.locator('.glass').filter({ hasText: /Fibonacci|Quick Sort|Merge Sort|Binary Search/ });
     this.blankEditorButton = page.locator('button', { hasText: 'blank editor' });
     this.uploadButton = page.locator('button', { hasText: 'Upload files' });

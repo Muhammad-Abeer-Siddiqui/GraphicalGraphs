@@ -54,6 +54,8 @@ export interface GraphNodeData {
   confidence?: 'high' | 'medium' | 'low' | 'unknown';
   /** Optional secondary text (e.g. signature). */
   sublabel?: string;
+  /** Replaces the category name on the node, where that would mislead. */
+  tag?: string;
   /** Parent symbol id, if nested. */
   parentId?: string | null;
   /** Number of children (for grouping badges). */

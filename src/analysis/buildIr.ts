@@ -233,8 +233,14 @@ function indexByName(project: CodeProject, include: (s: CodeSymbol) => boolean) 
     push(family, `${language.get(sym.file)}\u0000${sym.name}`, sym);
   }
   /** Definitions of `name` visible from `file`: its own first, then its language family's. */
-  return (file: string, name: string): CodeSymbol[] =>
-    local.get(`${file}\u0000${name}`) ?? family.get(`${language.get(file)}\u0000${name}`) ?? [];
+  return (file: string, name: string): CodeSymbol[] => {
+    const own = language.get(file);
+    const found = local.get(`${file}\u0000${name}`) ?? family.get(`${own}\u0000${name}`);
+    if (found) return found;
+    // Assembly is linked with C and C++, so calls cross between them.
+    const linked = own === 'assembly' ? ['c', 'cpp'] : own === 'c' || own === 'cpp' ? ['assembly'] : [];
+    return linked.map((l) => family.get(`${l}\u0000${name}`)).find(Boolean) ?? [];
+  };
 }
 
 /**
@@ -657,6 +663,8 @@ function explainSymbol(sym: CodeSymbol, project: CodeProject, out: CodeEdge[], i
       return `A try/catch block that guards against errors.`;
     case 'variable':
     case 'parameter':
+      if (sym.metadata.instruction) return `Sets ${sym.name} to ${String(sym.metadata.value)} (${String(sym.metadata.instruction)}).`;
+      if (sym.metadata.op === 'data') return `Data "${sym.name}", stored in memory: ${String(sym.metadata.value)}.`;
       return `${sym.kind === 'parameter' ? 'Parameter' : 'Variable'} "${sym.name}"${sym.metadata?.op ? ` (assigned with ${sym.metadata.op})` : ''}.`;
     case 'pointer':
       return `Pointer "${sym.name}" — references another variable's address.`;

@@ -66,7 +66,7 @@ test.describe('Landing Page', () => {
     await expect(page.locator('footer')).toContainText('React, Three.js, React Flow & Zustand');
   });
 
-  test('should display 10 languages supported message', async ({ page }) => {
-    await expect(page.locator('text=10 languages supported')).toBeVisible();
+  test('should display 11 languages supported message', async ({ page }) => {
+    await expect(page.locator('text=11 languages supported')).toBeVisible();
   });
 });

@@ -16,6 +16,7 @@ import { javaParser } from '@/analysis/parser/javaParser';
 import { goParser } from '@/analysis/parser/goParser';
 import { rustParser } from '@/analysis/parser/rustParser';
 import { csharpParser } from '@/analysis/parser/csharpParser';
+import { asmParser } from '@/analysis/parser/asmParser';
 
 export type LanguageCategory = 'popular' | 'systems' | 'object-oriented' | 'data';
 
@@ -150,6 +151,16 @@ export const LANGUAGE_REGISTRY: Record<LanguageId, LanguageDefinition> = {
     parser: csharpParser,
     commentSyntax: { line: '//', block: ['/*', '*/'] },
     capabilities: CAPS_ALL,
+  },
+  assembly: {
+    id: 'assembly',
+    displayName: 'Assembly',
+    aliases: ['asm', 'nasm', 'masm', 'gas'],
+    category: 'systems',
+    fileExtensions: ['.asm', '.s', '.S', '.nasm', '.masm'],
+    parser: asmParser,
+    commentSyntax: { line: ';' },
+    capabilities: { ...CAPS_SCRIPT, supportsClasses: false },
   },
   json: {
     id: 'json',

@@ -1898,6 +1898,214 @@ const jsonData = `{
 // Exported samples
 // ──────────────────────────────────────────────
 
+// ──────────────────────────────────────────────
+// Assembly examples
+// ──────────────────────────────────────────────
+
+const asmArray = `; Sum the positive numbers in an array (x86-64 Linux, NASM)
+section .data
+    numbers dd 4, -7, 15, 0, 23, -1
+    count   equ 6
+
+section .text
+global _start
+
+; eax = sum_positive(rdi = array, esi = length)
+sum_positive:
+    xor eax, eax            ; total = 0
+    xor ecx, ecx            ; i = 0
+.next:
+    cmp ecx, esi
+    jge .done
+    mov edx, [rdi + rcx*4]
+    cmp edx, 0
+    jle .skip
+    add eax, edx
+.skip:
+    inc ecx
+    jmp .next
+.done:
+    ret
+
+_start:
+    lea rdi, [rel numbers]
+    mov esi, count
+    call sum_positive
+    mov edi, eax
+    mov eax, 60             ; exit(total)
+    syscall`;
+
+const asmFactorial = `; Recursive factorial, printed with C's printf (x86-64, NASM)
+extern printf
+global main
+
+section .data
+    format db "%d! = %ld", 10, 0
+
+section .text
+factorial:
+    cmp edi, 1
+    jg .recurse
+    mov eax, 1
+    ret
+.recurse:
+    push rbx
+    mov ebx, edi
+    lea edi, [rbx - 1]
+    call factorial
+    imul rax, rbx
+    pop rbx
+    ret
+
+main:
+    push rbx
+    mov edi, 5
+    call factorial
+    lea rdi, [rel format]
+    mov esi, 5
+    mov rdx, rax
+    xor eax, eax
+    call printf
+    xor eax, eax
+    pop rbx
+    ret`;
+
+const asmBubble = `; Bubble sort: a loop inside a loop (32-bit x86, NASM)
+section .data
+    values dd 9, 4, 7, 1, 8
+    length equ 5
+
+section .text
+global bubble_sort
+
+bubble_sort:
+    mov ecx, length
+    dec ecx
+outer:
+    xor esi, esi
+inner:
+    mov eax, [values + esi*4]
+    mov ebx, [values + esi*4 + 4]
+    cmp eax, ebx
+    jle in_order
+    mov [values + esi*4], ebx
+    mov [values + esi*4 + 4], eax
+in_order:
+    inc esi
+    cmp esi, ecx
+    jl inner
+    dec ecx
+    jnz outer
+    ret`;
+
+const asmGcd = `# Greatest common divisor, as GCC writes it (x86-64, AT&T syntax)
+    .text
+    .globl gcd
+    .type gcd, @function
+gcd:
+    movl %edi, %eax
+    jmp .L2
+.L3:
+    movl %esi, %ecx
+    cltd
+    idivl %ecx
+    movl %ecx, %eax
+    movl %edx, %esi
+.L2:
+    testl %esi, %esi
+    jne .L3
+    ret
+
+    .globl main
+    .type main, @function
+main:
+    subq $8, %rsp
+    movl $36, %esi
+    movl $48, %edi
+    call gcd
+    addq $8, %rsp
+    ret`;
+
+const asmArm = `// Largest value in an array, and its absolute value (AArch64)
+    .data
+values: .word 12, -40, 33, 7
+
+    .text
+    .global _start
+
+// w0 = max(x0 = array, w1 = length)
+max:
+    ldr w2, [x0], #4        // best = first value
+    subs w1, w1, #1
+    b.eq finished
+again:
+    ldr w3, [x0], #4
+    cmp w3, w2
+    csel w2, w3, w2, gt
+    subs w1, w1, #1
+    b.ne again
+finished:
+    mov w0, w2
+    ret
+
+abs_value:
+    cmp w0, #0
+    b.ge positive
+    neg w0, w0
+positive:
+    ret
+
+_start:
+    adr x0, values
+    mov w1, #4
+    bl max
+    bl abs_value
+    mov x8, #93             // exit
+    svc #0`;
+
+const asmRiscv = `# Is a number even or odd, and Fibonacci (RISC-V)
+    .data
+even:   .asciz "even"
+odd:    .asciz "odd"
+
+    .text
+    .globl main
+
+# a0 = fib(a0)
+fib:
+    li t0, 2
+    blt a0, t0, fib_end
+    addi sp, sp, -16
+    sw ra, 12(sp)
+    sw a0, 8(sp)
+    addi a0, a0, -1
+    call fib
+    sw a0, 4(sp)
+    lw a0, 8(sp)
+    addi a0, a0, -2
+    call fib
+    lw t1, 4(sp)
+    add a0, a0, t1
+    lw ra, 12(sp)
+    addi sp, sp, 16
+fib_end:
+    ret
+
+main:
+    li a0, 10
+    call fib
+    andi t0, a0, 1
+    beqz t0, is_even
+    la a0, odd
+    j print
+is_even:
+    la a0, even
+print:
+    li a7, 4                # print string
+    ecall
+    li a7, 10               # exit
+    ecall`;
+
 export const SAMPLES: SampleProject[] = [
   // JavaScript
   { id: 'loop', title: 'Simple loop', description: 'A sum loop with a condition inside it.', language: 'javascript', fileName: 'process.js', code: loopProcess },
@@ -1975,6 +2183,14 @@ export const SAMPLES: SampleProject[] = [
   { id: 'csharp-fetchall', title: 'Parallel async', description: 'Task.WhenAll for parallel fetch.', language: 'csharp', fileName: 'Fetcher.cs', code: csharpAsync },
   { id: 'csharp-events', title: 'Events & delegates', description: 'Event emitter pattern.', language: 'csharp', fileName: 'Events.cs', code: csharpEvents },
   { id: 'csharp-exception', title: 'Custom exceptions', description: 'Typed exceptions with properties.', language: 'csharp', fileName: 'Wallet.cs', code: csharpException },
+
+  // Assembly
+  { id: 'asm-array', title: 'Loop over an array', description: 'x86-64 loop with a condition inside.', language: 'assembly', fileName: 'sum.asm', code: asmArray },
+  { id: 'asm-factorial', title: 'Recursion', description: 'x86-64 factorial, printed with printf.', language: 'assembly', fileName: 'factorial.asm', code: asmFactorial },
+  { id: 'asm-bubble', title: 'Bubble sort', description: 'Nested loops in 32-bit x86.', language: 'assembly', fileName: 'bubble.asm', code: asmBubble },
+  { id: 'asm-gcd', title: 'Compiler output', description: 'GCD in AT&T syntax, as GCC emits it.', language: 'assembly', fileName: 'gcd.s', code: asmGcd },
+  { id: 'asm-arm', title: 'ARM64 maximum', description: 'AArch64 loop, calls and a system call.', language: 'assembly', fileName: 'max.s', code: asmArm },
+  { id: 'asm-riscv', title: 'RISC-V Fibonacci', description: 'Double recursion and an if / else.', language: 'assembly', fileName: 'fib.s', code: asmRiscv },
 
   // JSON
   { id: 'json-config', title: 'Package config', description: 'Package.json with deps and scripts.', language: 'json', fileName: 'package.json', code: jsonConfig },

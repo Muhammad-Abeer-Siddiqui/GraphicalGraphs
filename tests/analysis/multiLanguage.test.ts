@@ -13,7 +13,7 @@ function byKind(project: ReturnType<typeof buildProject>, kind: string) {
 }
 
 describe('language detection', () => {
-  it('maps extensions to all 10 languages', () => {
+  it('maps extensions to all 11 languages', () => {
     const cases: [string, LanguageId][] = [
       ['a.js', 'javascript'],
       ['a.ts', 'typescript'],
@@ -26,6 +26,8 @@ describe('language detection', () => {
       ['a.go', 'go'],
       ['a.rs', 'rust'],
       ['a.cs', 'csharp'],
+      ['a.asm', 'assembly'],
+      ['a.S', 'assembly'],
       ['a.json', 'json'],
     ];
     for (const [path, lang] of cases) {
@@ -33,8 +35,8 @@ describe('language detection', () => {
     }
   });
 
-  it('reports all 10 languages as supported', () => {
-    for (const lang of ['javascript', 'typescript', 'python', 'c', 'cpp', 'java', 'go', 'rust', 'csharp', 'json'] as LanguageId[]) {
+  it('reports all 11 languages as supported', () => {
+    for (const lang of ['javascript', 'typescript', 'python', 'c', 'cpp', 'java', 'go', 'rust', 'csharp', 'assembly', 'json'] as LanguageId[]) {
       expect(isLanguageSupported(lang)).toBe(true);
     }
   });
@@ -193,7 +195,7 @@ describe('all new languages produce explanations without crashing', () => {
 
 describe('parsers never throw — partial output on malformed input', () => {
   it('returns partial output without throwing for all new languages', () => {
-    for (const lang of ['c', 'cpp', 'java', 'go', 'rust', 'csharp'] as LanguageId[]) {
+    for (const lang of ['c', 'cpp', 'java', 'go', 'rust', 'csharp', 'assembly'] as LanguageId[]) {
       const result = parseSource('this is { not valid (( syntax @@@', 'x', lang);
       expect(result.symbols).toBeDefined();
       expect(result.edges).toBeDefined();

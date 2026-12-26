@@ -56,7 +56,7 @@ export function Inspector({ onGoToSource }: { onGoToSource?: () => void }) {
   const cat = categoryOf(sym);
   const color = NODE_COLORS[cat] ?? NODE_COLORS.function;
   const Icon = NODE_ICONS[cat] ?? NODE_ICONS.function;
-  const catLabel = nodeLabel(sym.kind, cat);
+  const catLabel = (sym.metadata.tag as string | undefined) ?? nodeLabel(sym.kind, cat);
 
   const goToSource = () => {
     // The editor follows the selection; re-selecting makes it scroll there again.
@@ -213,7 +213,7 @@ export function Inspector({ onGoToSource }: { onGoToSource?: () => void }) {
         </Section>
 
         {/* Data flow */}
-        {(relations && (relations.dataFrom.length || relations.dataTo.length)) && (
+        {relations && relations.dataFrom.length + relations.dataTo.length > 0 && (
           <Section title="Data flow" icon={<GitFork size={13} />}>
             {relations.dataFrom.length > 0 && (
               <div className="mb-1.5">
