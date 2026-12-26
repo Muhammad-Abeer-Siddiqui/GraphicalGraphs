@@ -64,7 +64,9 @@ export function nodeFromSymbol(sym: CodeSymbol, childCount: number): GraphNodeDa
     confidence: sym.metadata?.confidence as GraphNodeData['confidence'],
     sublabel: sym.kind === 'function' || sym.kind === 'method'
       ? sym.params?.length ? `(${sym.params.join(', ')})` : '()'
-      : undefined,
+      // Registers are set over and over, so say to what.
+      : sym.metadata.instruction ? `= ${String(sym.metadata.value)}` : undefined,
+    tag: sym.metadata.tag as string | undefined,
     parentId: sym.parentId,
     childCount,
     sourceSymbolId: sym.id,

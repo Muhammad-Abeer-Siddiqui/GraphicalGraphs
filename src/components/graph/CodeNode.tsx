@@ -9,7 +9,7 @@ function CodeNodeInner({ data, selected, id }: NodeProps) {
   const d = data as unknown as GraphNodeData;
   const color = NODE_COLORS[d.category] ?? '#4d7dff';
   const Icon = NODE_ICONS[d.category] ?? NODE_ICONS.function;
-  const label = nodeLabel(d.kind, d.category);
+  const label = d.tag ?? nodeLabel(d.kind, d.category);
 
   // Narrow selectors: a node must not re-render because, say, the code changed.
   const nodeLabels = useStore((s) => s.settings.nodeLabels);

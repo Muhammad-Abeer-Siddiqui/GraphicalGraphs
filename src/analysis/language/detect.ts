@@ -1,4 +1,5 @@
 import type { LanguageId } from '@/types/ir';
+import { looksLikeAssembly } from '@/analysis/parser/asmSyntax';
 
 /** Map a file path / extension to a language id. */
 export function detectLanguageFromPath(filePath: string): LanguageId {
@@ -22,6 +23,8 @@ export function detectLanguageFromPath(filePath: string): LanguageId {
   if (lower.endsWith('.rs')) return 'rust';
   // C#
   if (lower.endsWith('.cs')) return 'csharp';
+  // Assembly (`.S` is lower-cased above)
+  if (/\.(?:asm|s|nasm|masm)$/.test(lower)) return 'assembly';
   return 'unknown';
 }
 
@@ -36,6 +39,7 @@ const SUPPORTED: LanguageId[] = [
   'go',
   'rust',
   'csharp',
+  'assembly',
   'json',
 ];
 
@@ -53,6 +57,7 @@ const SUPPORTED_NAMES: Record<string, string> = {
   go: 'Go',
   rust: 'Rust',
   csharp: 'C#',
+  assembly: 'Assembly',
   json: 'JSON',
 };
 
@@ -86,6 +91,8 @@ export function detectLanguageFromContent(source: string): LanguageId {
       /* fall through */
     }
   }
+
+  if (looksLikeAssembly(source)) return 'assembly';
 
   // Python signals.
   const pyScore = lines.filter((l) => {

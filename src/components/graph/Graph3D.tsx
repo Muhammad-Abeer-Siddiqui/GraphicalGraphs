@@ -69,7 +69,7 @@ function NodeCard({ data, pos, selected, active, dimmed, float, onSelect }: {
         {data.label.length > 22 ? data.label.slice(0, 21) + '…' : data.label}
       </Text>
       <Text position={[0, -0.32, 0.2]} fontSize={0.16} color="#ffffff" fillOpacity={dimmed ? 0.15 : 0.75} anchorX="center" anchorY="middle">
-        {nodeLabel(data.kind, data.category)}{data.recursive ? ' · RECURSIVE' : ''}
+        {data.tag ?? nodeLabel(data.kind, data.category)}{data.recursive ? ' · RECURSIVE' : ''}
       </Text>
     </group>
   );

@@ -34,25 +34,28 @@ export function enrichWithDataFlow(project: CodeProject): void {
     }
     return true;
   };
+  /** What a value is known by: `al`, `eax` and `rax` are one register, so assembly sets `key`. */
+  const keyOf = (s: CodeSymbol): string => (s.metadata.key as string | undefined) ?? s.name;
   const byName = new Map<string, CodeSymbol[]>();
   for (const v of variables) {
-    const arr = byName.get(v.name) ?? [];
+    const arr = byName.get(keyOf(v)) ?? [];
     arr.push(v);
-    byName.set(v.name, arr);
+    byName.set(keyOf(v), arr);
   }
 
   // For each variable, look at the RHS expression text (captured in source slice via
   // metadata) and link to variables it reads.
   for (const v of variables) {
-    const rhs = (v.metadata?.value as string | undefined) ?? readRhs(fileByPath.get(v.file)?.source, v);
-    if (!rhs) continue;
-    const refs = referencedNames(rhs);
+    const known = v.metadata.reads as string[] | undefined;
+    const rhs = known ? '' : (v.metadata?.value as string | undefined) ?? readRhs(fileByPath.get(v.file)?.source, v);
+    if (!known && !rhs) continue;
+    const refs = known ?? referencedNames(rhs!);
     for (const name of refs) {
       const candidates = byName.get(name);
       if (!candidates) continue;
       // link to the most recent (textually preceding) declaration in same scope/file
       const prior = candidates
-        .filter((c) => c.file === v.file && c.range.start < v.range.start && visibleFrom(c, v))
+        .filter((c) => c.file === v.file && (c.range.start < v.range.start || c.metadata.op === 'data') && c.id !== v.id && visibleFrom(c, v))
         .sort((a, b) => b.range.start - a.range.start)[0];
       if (prior && prior.id !== v.id) {
         project.edges.push({
@@ -60,7 +63,7 @@ export function enrichWithDataFlow(project: CodeProject): void {
           source: prior.id,
           target: v.id,
           kind: 'data-flow',
-          label: `=${name}`,
+          label: `=${known ? prior.name : name}`,
           direction: 'forward',
           confidence: 'medium',
         });
