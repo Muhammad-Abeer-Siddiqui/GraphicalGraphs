@@ -17,6 +17,7 @@ export type LanguageId =
   | 'go'
   | 'rust'
   | 'csharp'
+  | 'assembly'
   | 'json'
   | 'unknown';
 

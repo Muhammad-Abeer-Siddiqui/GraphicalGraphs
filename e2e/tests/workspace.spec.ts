@@ -97,3 +97,31 @@ test.describe('Workspace', () => {
     await expect(page.locator('.glass-strong')).toBeVisible();
   });
 });
+
+test.describe('Assembly', () => {
+  test('opens a sample, draws its structure and plays it', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Assembly', exact: true }).click();
+    await page.getByRole('button', { name: /Loop over an array/ }).click();
+    await expect(page.locator('select[title="Select language"]')).toHaveValue('assembly');
+    await expect(page.locator('.react-flow__node').filter({ hasText: 'while (ecx < esi)' })).toHaveCount(1);
+    await page.getByTitle('Run execution animation').click();
+    await expect(page.locator('.react-flow__node [data-exec-active="true"]')).toHaveCount(1);
+    expect(errors).toEqual([]);
+  });
+
+  test('recognises assembly put into the blank editor', async ({ page }) => {
+    await page.goto('/');
+    await page.getByRole('button', { name: /blank editor/ }).click();
+    await page.locator('.cm-content').fill('start:\n  mov eax, 5\nagain:\n  dec eax\n  jnz again\n  ret\n');
+    await expect(page.locator('select[title="Select language"]')).toHaveValue('assembly');
+    await expect(node(page, 'do … while (eax != 0)')).toHaveCount(1);
+  });
+
+  test('names the language of a file without an extension', async ({ page }) => {
+    await open(page, { pasted: 'start:\n  mov eax, 5\n  cmp eax, ebx\n  je done\n  inc eax\ndone:\n  ret\n' });
+    await expect(page.locator('select[title="Select language"]')).toHaveValue('assembly');
+  });
+});

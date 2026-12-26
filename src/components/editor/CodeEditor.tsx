@@ -6,6 +6,7 @@ import { cpp } from '@codemirror/lang-cpp';
 import { java } from '@codemirror/lang-java';
 import { rust } from '@codemirror/lang-rust';
 import { go } from '@codemirror/lang-go';
+import { StreamLanguage } from '@codemirror/language';
 import { oneDark } from '@codemirror/theme-one-dark';
 import {
   EditorView,
@@ -19,6 +20,43 @@ import { useStore } from '@/store';
 import { defaultLightThemeOption } from '@uiw/react-codemirror';
 import { SUPPORTED_LANGUAGES } from '@/analysis/language/detect';
 import { LANGUAGE_REGISTRY } from '@/analysis/language/registry';
+
+/** Colours assembly of any syntax; the parser does the real reading. */
+const assembly = StreamLanguage.define<{ inBlock: boolean; seenWord: boolean }>({
+  name: 'assembly',
+  startState: () => ({ inBlock: false, seenWord: false }),
+  token(stream, state) {
+    if (stream.sol()) state.seenWord = false;
+    if (state.inBlock) {
+      if (stream.skipTo('*/')) {
+        stream.match('*/');
+        state.inBlock = false;
+      } else stream.skipToEnd();
+      return 'comment';
+    }
+    if (stream.eatSpace()) return null;
+    if (stream.match('/*')) {
+      state.inBlock = true;
+      return 'comment';
+    }
+    if (stream.match(/^(?:;|\/\/|#(?![-\w])|@\s).*/)) return 'comment';
+    if (stream.match(/^"(?:\\.|[^"\\])*"?|^'(?:\\.|[^'\\])*'?/)) return 'string';
+    if (stream.match(/^[#$]?-?(?:0x[\da-f]+|\d[\da-f]*h?)\b/i)) return 'number';
+    if (stream.match(/^[\w.$?@%]+:/)) return 'labelName';
+    if (stream.match(/^%?(?:[er]?[abcd]x|[er]?[sd]i|[er]?[sbi]p|[abcd][lh]|r\d+[dwb]?|[xyz]mm\d+|[wxvqst]\d+|a\d|lr|ra|pc|zero|[wx]zr)\b/i)) return 'variableName.special';
+    if (!state.seenWord && stream.match(/^[.%#]\w+/)) {
+      state.seenWord = true;
+      return 'meta';
+    }
+    if (stream.match(/^[A-Za-z_.$][\w.$]*/)) {
+      const first = !state.seenWord;
+      state.seenWord = true;
+      return first ? 'keyword' : 'variableName';
+    }
+    stream.next();
+    return null;
+  },
+});
 
 /** Effect carrying the currently highlighted symbol range (start/end char offsets). */
 const setHighlight = StateEffect.define<{ start: number; end: number } | null>();
@@ -117,6 +155,11 @@ const KEYWORDS: Record<string, string[]> = {
     'void', 'int', 'long', 'double', 'float', 'bool', 'string', 'var', 'return', 'if',
     'else', 'for', 'while', 'foreach', 'do', 'switch', 'case', 'break', 'continue', 'new',
     'async', 'await', 'Task', 'null', 'true', 'false', 'get', 'set',
+  ],
+  assembly: [
+    'section', 'global', 'extern', 'syscall', 'call', 'push', 'pop', 'mov', 'movzx', 'lea',
+    'add', 'sub', 'imul', 'idiv', 'inc', 'dec', 'cmp', 'test', 'xor', 'and', 'jmp', 'ret',
+    'eax', 'ebx', 'ecx', 'edx', 'rax', 'rbx', 'rcx', 'rdx', 'rsi', 'rdi', 'rsp', 'rbp',
   ],
 };
 
@@ -254,6 +297,8 @@ export function CodeEditor({ onChange }: { onChange?: (code: string) => void }) 
               ? rust()
               : language === 'go'
                 ? go()
+                : language === 'assembly'
+                ? assembly
                 : javascript({ jsx: true, typescript: language === 'typescript' });
     return [
       langExt,
@@ -277,8 +322,9 @@ export function CodeEditor({ onChange }: { onChange?: (code: string) => void }) 
           : next === 'go' ? '.go'
           : next === 'rust' ? '.rs'
           : next === 'csharp' ? '.cs'
+          : next === 'assembly' ? '.asm'
           : '.js';
-      const base = name.replace(/\.(js|jsx|ts|tsx|mjs|cjs|py|json|c|h|cpp|cc|cxx|hpp|hxx|java|go|rs|cs)$/i, '') || 'main';
+      const base = name.replace(/\.(js|jsx|ts|tsx|mjs|cjs|py|json|c|h|cpp|cc|cxx|hpp|hxx|java|go|rs|cs|asm|s|nasm|masm)$/i, '') || 'main';
       const current = useStore.getState().files;
       let newName = base + ext;
       for (let n = 2; current.some((f) => f.path === newName && f.path !== name); n++) newName = `${base}-${n}${ext}`;

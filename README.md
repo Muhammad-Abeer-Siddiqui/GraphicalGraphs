@@ -21,9 +21,11 @@ this value come from?”* in seconds instead of scroll-minutes.
 
 ## Features
 
-- **Ten languages, parsed not grepped** — **JavaScript** and **TypeScript** use
+- **Eleven languages, parsed not grepped** — **JavaScript** and **TypeScript** use
   `@babel/parser`; **Python, C, C++, Java, Go, Rust and C#** use purpose-built
-  tokenizers and structural parsers; **JSON** is drawn as a config tree. One project
+  tokenizers and structural parsers; **Assembly** (x86/x86-64 in Intel or AT&T
+  syntax, ARM/AArch64, RISC-V, MIPS) has its loops and branches recovered from labels
+  and jumps; **JSON** is drawn as a config tree. One project
   can mix them. The non-JS parsers understand structure (types, functions, branches,
   loops, calls), not full semantics: there is no type checking or macro expansion.
 - **Graph views**:

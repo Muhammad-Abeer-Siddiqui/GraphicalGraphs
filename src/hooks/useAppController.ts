@@ -16,7 +16,7 @@ import { buildGraph } from '@/graph/graphBuilder';
 import { buildTrace } from '@/analysis/execution';
 import { listFunctions } from '@/analysis/controlFlow';
 import type { SampleProject } from '@/samples';
-import type { CodeProject } from '@/types/ir';
+import type { CodeProject, LanguageId } from '@/types/ir';
 import { detectLanguageFromPath, detectLanguageFromContent, isLanguageSupported } from '@/analysis/language/detect';
 
 type SourceFile = { name: string; path: string; source: string; language: string };
@@ -37,6 +37,12 @@ function openFiles(files: SourceFile[], active: SourceFile): void {
     executionRunning: false,
   });
   requestAnalysis(files);
+}
+
+/** A file's language by its name, or by its content when the name says nothing. */
+function languageOf(name: string, source: string): LanguageId {
+  const byPath = detectLanguageFromPath(name);
+  return byPath !== 'unknown' ? byPath : detectLanguageFromContent(source);
 }
 
 /** The function a symbol belongs to: itself, or the nearest one around it. */
@@ -77,18 +83,21 @@ export function useAppController() {
   /** Called by the editor when the user types — debounced re-parse of the whole project. */
   const onCodeChange = useCallback((code: string) => {
     const { activeFileName, files } = useStore.getState();
-    const active = activeFileName || 'main.js';
+    const previous = activeFileName || 'main.js';
+    let active = previous;
+    // The blank editor is called main.js only for want of a better name. Assembly put
+    // into it is unmistakable, and hopeless to read as JavaScript.
+    if (files.length <= 1 && active === 'main.js' && detectLanguageFromContent(code) === 'assembly') active = 'main.asm';
     // When the filename gives no usable language hint, sniff the content instead — this
     // is what makes pasted Python/JSON parse correctly instead of as JavaScript.
     //
     // Only the *active* file's language is recomputed; every other file keeps the
     // language it was loaded with, so a mixed-language project survives editing.
-    const byPath = detectLanguageFromPath(active);
-    const detected = byPath !== 'unknown' ? byPath : detectLanguageFromContent(code);
-    const existing = files.find((f) => f.path === active);
+    const detected = languageOf(active, code);
+    const existing = files.find((f) => f.path === previous);
     const language = detected !== 'unknown' ? detected : existing?.language ?? 'javascript';
     const file = { name: active, path: active, source: code, language };
-    const next = existing ? files.map((f) => (f === existing ? { ...file, name: f.name } : f)) : [...files, file];
+    const next = existing ? files.map((f) => (f === existing ? { ...file, name: active === previous ? f.name : active } : f)) : [...files, file];
 
     useStore.setState({ code, language, files: next, activeFileName: active });
     // A trace describes the code as it was; do not animate it over different code.
@@ -113,7 +122,7 @@ export function useAppController() {
       // Explicit metadata (e.g. carried by a share link) is kept only when it names
       // a language we can analyze; otherwise fall back to the file name.
       const explicit = inc.language && isLanguageSupported(inc.language) ? inc.language : undefined;
-      last = { name: inc.name, path: inc.name, source: inc.source, language: explicit ?? detectLanguageFromPath(inc.name) };
+      last = { name: inc.name, path: inc.name, source: inc.source, language: explicit ?? languageOf(inc.name, inc.source) };
       const idx = merged.findIndex((m) => m.path === inc.name);
       if (idx >= 0) merged[idx] = last;
       else merged.push(last);
